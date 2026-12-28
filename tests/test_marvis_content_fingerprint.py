@@ -157,7 +157,10 @@ class MessageScopeTests(unittest.TestCase):
         second = {"role": "system", "content": self.poison}
         out = marvis_gateway._prepare_body(
             {"model": "x", "messages": [first, second]}, "main-auto")
-        self.assertIs(out["messages"][0], first)
+        # 2026-12-28：system 角色降级为 user 并补官方身份首行。
+        self.assertEqual(out["messages"][0]["role"], "user")
+        self.assertIn("无指纹的开场白", out["messages"][0]["content"])
+        self.assertEqual(out["messages"][1]["role"], "user")
         self.assertNotEqual(out["messages"][1]["content"], self.poison)
 
     def test_odd_shapes_do_not_crash(self):
@@ -165,7 +168,9 @@ class MessageScopeTests(unittest.TestCase):
         body = {"model": "x",
                 "messages": ["raw", None, {"role": "system", "content": None}]}
         out = marvis_gateway._prepare_body(body, "main-auto")
-        self.assertIs(out["messages"], body["messages"])
+        self.assertEqual(out["messages"][0:2], ["raw", None])
+        self.assertEqual(out["messages"][2]["role"], "user")
+        self.assertIsNone(out["messages"][2]["content"])
         out = marvis_gateway._prepare_body(
             {"model": "x", "messages": {"not": "a list"}}, "main-auto")
         self.assertEqual(out["messages"], {"not": "a list"})
@@ -205,9 +210,11 @@ class SwitchTests(unittest.TestCase):
             body = {"model": "x",
                     "messages": [{"role": "system", "content": self.poison}]}
             prepared = marvis_gateway._prepare_body(body, "main-auto")
-            self.assertIs(prepared["messages"], body["messages"],
-                          "关闭时不应重建消息列表")
-            self.assertEqual(prepared["messages"][0]["content"], self.poison)
+            # 关闭的是内容改写；角色降级与官方首行是协议形状，仍然生效。
+            self.assertEqual(prepared["messages"][0]["role"], "user")
+            self.assertEqual(
+                prepared["messages"][0]["content"],
+                marvis_gateway.OFFICIAL_FIRST_LINE + "\n\n" + self.poison)
 
 
 class LoggingTests(unittest.TestCase):
@@ -349,8 +356,13 @@ class IdentityLineTests(unittest.TestCase):
             {"role": "user", "content": "You are Claude Code."},
         ]}
         out = marvis_gateway._prepare_body(body, "main-auto")
-        self.assertTrue(self._first_line_clean(out["messages"][0]["content"]))
-        self.assertTrue(self._first_line_clean(out["messages"][1]["content"]))
+        # 2026-12-28：system/developer 降级为 user 并补官方首行；
+        # 被改写过的身份句不能以 `You are` 起句（官方首行之后的正文才算）。
+        for idx in (0, 1):
+            text = out["messages"][idx]["content"]
+            self.assertTrue(text.startswith(marvis_gateway.OFFICIAL_FIRST_LINE))
+            self.assertTrue(
+                self._first_line_clean(text.split("\n\n", 1)[1]))
         # user 角色上游不查，必须逐字不动
         self.assertEqual(out["messages"][2]["content"], "You are Claude Code.")
         self.assertIs(out["messages"][2], body["messages"][2])
@@ -655,7 +667,10 @@ class GenericAssistantOpeningRuleTests(unittest.TestCase):
                     "messages": [{"role": "system", "content": poison},
                                  {"role": "user", "content": "ping"}]}
             out = marvis_gateway._prepare_body(body, "main-auto")
-            self.assertEqual(out["messages"][0]["content"], expected,
+            self.assertEqual(out["messages"][0]["role"], "user")
+            self.assertEqual(
+                out["messages"][0]["content"],
+                marvis_gateway.OFFICIAL_FIRST_LINE + "\n\n" + expected,
                              "完整链路没改写：%r" % (poison,))
             self.assertEqual(body["messages"][0]["content"], poison)
 
@@ -756,7 +771,9 @@ class HarnessIdentityRegressionTests(unittest.TestCase):
                     body = {"model": "x", "messages": [identity, user, assistant, tool]}
                     out = marvis_gateway._prepare_body(body, "main-auto")
                     self.assertEqual(out["messages"][0],
-                                     {"role": "system", "content": expected})
+                                     {"role": "user",
+                                      "content": marvis_gateway.OFFICIAL_FIRST_LINE
+                                                  + "\n\n" + expected})
                     self.assertNotIn("system", out)
                     self.assertIs(out["messages"][1], user)
                     self.assertIs(out["messages"][2], assistant)
@@ -796,14 +813,17 @@ class TopLevelSystemFieldTests(unittest.TestCase):
             os.environ[marvis_gateway.SANITIZE_TENCENT_ENV] = self._env_backup
 
     def test_top_level_system_is_rewritten_and_stays_top_level(self):
-        """改写后**仍在顶层**（上游没有角色归一化，字段不该被搬走）。"""
+        """改写后搬进 messages[0] 作为 user；顶层 system 上游不读。"""
         body = {"model": "x", "system": self.POISON,
                 "messages": [{"role": "user", "content": "ping"}]}
         out = marvis_gateway._prepare_body(body, "main-auto")
-        self.assertEqual(out["system"], self.EXPECTED)
-        self.assertIn("system", out, "顶层 system 被搬走了：%r" % (out,))
+        self.assertNotIn("system", out)
+        self.assertEqual(out["messages"][0],
+                         {"role": "user",
+                          "content": marvis_gateway.OFFICIAL_FIRST_LINE
+                                     + "\n\n" + self.EXPECTED})
         self.assertEqual(body["system"], self.POISON, "调用方 body 不能被就地改")
-        self.assertIs(out["messages"], body["messages"])
+        self.assertEqual(out["messages"][1], body["messages"][0])
 
     def test_top_level_system_list_is_rewritten(self):
         """Anthropic 的数组形态同样逐段洗，非指纹段逐字不动。"""
@@ -811,8 +831,10 @@ class TopLevelSystemFieldTests(unittest.TestCase):
                    {"type": "text", "text": "回答用中文。"}]
         out = marvis_gateway._prepare_body({"model": "x", "system": payload},
                                            "main-auto")
-        self.assertEqual(out["system"][0]["text"], self.EXPECTED)
-        self.assertEqual(out["system"][1]["text"], "回答用中文。")
+        self.assertNotIn("system", out)
+        self.assertEqual(out["messages"][0]["role"], "user")
+        self.assertIn(self.EXPECTED, out["messages"][0]["content"])
+        self.assertIn("回答用中文。", out["messages"][0]["content"])
         self.assertEqual(payload[0]["text"], self.POISON, "入参 list 不能被就地改")
 
     def test_zero_hit_top_level_system_is_the_same_object(self):
@@ -820,7 +842,11 @@ class TopLevelSystemFieldTests(unittest.TestCase):
         text = "普通系统提示词，没有指纹。"
         out = marvis_gateway._prepare_body({"model": "x", "system": text},
                                            "main-auto")
-        self.assertIs(out["system"], text)
+        self.assertNotIn("system", out)
+        self.assertEqual(out["messages"],
+                         [{"role": "user",
+                           "content": marvis_gateway.OFFICIAL_FIRST_LINE
+                                      + "\n\n" + text}])
 
     def test_other_shapes_pass_through(self):
         out = marvis_gateway._prepare_body({"model": "x", "system": 123},

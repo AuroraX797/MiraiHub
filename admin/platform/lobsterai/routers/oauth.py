@@ -295,40 +295,20 @@ def auth_exchange(body: ExchangeIn, _: bool = Depends(require_admin),
 # ---------------------------------------------------------------------------
 def _page(ok: bool, title: str, detail: str,
           account: dict | None = None) -> HTMLResponse:
-    """极简结果页：不依赖控制台前端，手机/浏览器都能看。"""
-    color = "#16a34a" if ok else "#dc2626"
-    icon = "✓" if ok else "✕"
-    lines = "".join(
-        "<div class=\"row\"><span>%s</span><b>%s</b></div>"
-        % (key, val) for key, val in (account or {}).items())
-    html = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<title>LobsterAI 授权</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
- body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-      background:#0f1115;color:#e6e8ee;font:15px/1.6 -apple-system,"Segoe UI",sans-serif}
- .card{max-width:520px;padding:36px 40px;border-radius:16px;background:#171a21;
-       border:1px solid #262b36;box-shadow:0 18px 50px rgba(0,0,0,.45)}
- .icon{width:56px;height:56px;border-radius:50%%;display:flex;align-items:center;
-       justify-content:center;font-size:30px;font-weight:700;color:#fff;
-       background:%(color)s;margin-bottom:18px}
- h1{margin:0 0 10px;font-size:20px}
- p{margin:0;color:#9aa3b2;word-break:break-all}
- .row{display:flex;justify-content:space-between;gap:16px;padding:8px 0;
-      border-bottom:1px solid #232833;font-size:14px}
- .row b{color:#e6e8ee;font-weight:600}
- .hint{margin-top:22px;font-size:13px;color:#6b7484}
-</style></head><body><div class="card">
-<div class="icon">%(icon)s</div><h1>%(title)s</h1><p>%(detail)s</p>
-%(lines)s
-<div class="hint">这个页面可以直接关闭。返回 MiraiHub 控制台刷新账号列表即可。</div>
-</div>
-<script>setTimeout(function(){try{window.close()}catch(e){}},2500)</script>
-</body></html>""" % {"color": color, "icon": icon, "title": _esc(title),
-                    "detail": _esc(detail), "lines": lines}
-    return HTMLResponse(html)
+    """结果页：统一版式（`admin/platform/callback_page.py`），这里只传文案。
 
+    以前这套页面各平台各写一份（Trae 白底蓝、LobsterAI 深灰绿圈、FreeCode 近黑青字），
+    同一个产品连着授权三个平台像换了三个软件 —— 现在共用一份，改样式只改一处。
+    """
+    from admin.platform import callback_page
 
-def _esc(text: str) -> str:
-    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;"))
+    rows = [(str(key), str(val)) for key, val in (account or {}).items()]
+    return callback_page.render(
+        ok=ok,
+        title=title,
+        message=detail,
+        platform="LobsterAI",
+        rows=rows,
+        hint="这个页面可以直接关闭。返回 MiraiHub 控制台刷新账号列表即可。",
+        auto_close=2.5,
+    )

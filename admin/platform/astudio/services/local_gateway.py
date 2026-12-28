@@ -291,30 +291,46 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AStudio 授权 · 本地网关</title>
 <style>
-  :root { color-scheme: dark light; }
+  /* 与 `admin/platform/callback_page.py` 同一套色板：
+     全产品的本地授权页看起来得像同一个软件。 */
+  :root {
+    color-scheme: dark light;
+    --bg:#0b0f14; --card:#111820; --line:#1f2a35; --fg:#e6edf3; --muted:#9aa7b4;
+    --ok:#2dd4bf; --fail:#f87171; --info:#93c5fd;
+    --ok-soft:rgba(45,212,191,.12); --fail-soft:rgba(248,113,113,.12);
+    --info-soft:rgba(208,160,42,.15); --shadow:0 24px 60px rgba(0,0,0,.45);
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f6f7f9; --card:#ffffff; --line:#e5e7eb; --fg:#111827; --muted:#6b7280;
+      --ok:#0f766e; --fail:#b91c1c; --info:#b45309;
+      --ok-soft:rgba(15,118,110,.10); --fail-soft:rgba(185,28,28,.10);
+      --info-soft:rgba(180,83,9,.12); --shadow:0 18px 40px rgba(15,23,42,.12); }
+  }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center;
-         font: 15px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-         background: #0f1115; color: #e6e8ee; padding: 24px; }
-  .card { width: min(520px, 100%); background: #171a21; border: 1px solid #262b36;
-          border-radius: 16px; padding: 28px 26px; box-shadow: 0 18px 50px rgba(0,0,0,.35); }
-  h1 { margin: 0 0 6px; font-size: 18px; letter-spacing: .2px; }
-  .sub { margin: 0 0 20px; color: #8b93a7; font-size: 13px; }
+         font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: var(--bg); color: var(--fg); padding: 24px;
+         -webkit-font-smoothing: antialiased; }
+  .card { width: min(520px, 100%); background: var(--card); border: 1px solid var(--line);
+          border-radius: 16px; padding: 32px 36px; box-shadow: var(--shadow); }
+  h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; letter-spacing: .01em; }
+  .sub { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
   .row { display: flex; align-items: center; gap: 10px; margin: 14px 0; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: #d0a02a;
-         box-shadow: 0 0 0 4px rgba(208,160,42,.15); flex: none; }
-  .dot.ok { background: #37c07a; box-shadow: 0 0 0 4px rgba(55,192,122,.15); }
-  .dot.bad { background: #ef5b5b; box-shadow: 0 0 0 4px rgba(239,91,91,.15); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--info);
+         box-shadow: 0 0 0 4px var(--info-soft); flex: none; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 4px var(--ok-soft); }
+  .dot.bad { background: var(--fail); box-shadow: 0 0 0 4px var(--fail-soft); }
   .state { font-weight: 600; }
-  .account { color: #8b93a7; font-size: 13px; word-break: break-all; }
+  .account { color: var(--muted); font-size: 13px; word-break: break-all; }
   .go { margin: 6px 0 2px; width: 100%; padding: 12px 16px; border: 0;
-        border-radius: 10px; background: #3b7de0; color: #fff; font-size: 14.5px;
+        border-radius: 10px; background: var(--fg); color: var(--card); font-size: 14.5px;
         font-weight: 600; cursor: pointer; }
-  .go:hover { background: #4a8bec; }
+  .go:hover { opacity: .92; }
   .go[disabled] { opacity: .6; cursor: default; }
-  .hint { margin: 18px 0 0; color: #6f778a; font-size: 12.5px; border-top: 1px solid #232833;
+  .hint { margin: 18px 0 0; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line);
           padding-top: 14px; }
-  code { background: #21262f; border-radius: 6px; padding: 1px 6px; font-size: 12px; }
+  code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+         padding: 1px 6px; font-size: 12px; }
 </style>
 </head><body>
 <div class="card">

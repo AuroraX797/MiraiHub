@@ -334,17 +334,25 @@ FLOWS: dict[str, dict[str, Any]] = {
             "body": {},
         },
     },
-    # FreeCode（2026-12-25 接入）：设备码授权，不弹浏览器。
-    #   上游给 user_code + verification_uri，用户在**自己的**浏览器里点授权；
-    #   服务端轮询换票并直接建号（refresh_token + DPoP 私钥 + 机器身份）。
-    #   poll 只认 GET —— 前端 `pollBrowserAuth` 发的是 GET，POST 那条是给脚本用的。
+    # FreeCode（2026-12-25 接入；2026-12-28 换成**授权码 + PKCE 回环回调**）：
+    #
+    # 「授权登录」= 浏览器授权，但**没有确认按钮**：
+    #   begin  → `POST /api/freecode/oauth/start`
+    #            返回 authorize 链接（client_id=freecode-cli / S256 / 回环
+    #            `http://127.0.0.1:<port>/callback`），服务端顺手 `open` 打开；
+    #   浏览器 → 用户登录（如果是新号）/ 同意 → 上游 302 回我们的 `/callback?code=…`；
+    #   回调   → 我们换票（`grant_type=authorization_code` + code_verifier）并建号；
+    #   poll   → `GET /api/freecode/oauth/status?state=…`，前端只看 pending/done。
+    #
+    # 为什么不用设备码：设备码最后一步是网页上的「connect and continue」，
+    # 而 `POST /api/auth/device/approve` 只认浏览器会话 Cookie（DPoP 令牌 403），
+    # 注定要人点。授权码这条路把「点」换成了「302 回来」，登录完就自动完成。
+    # 设备码接口仍保留（`/api/freecode/device-login/*`），公开注册页与脚本还在用。
     "freecode": {
         "kind": "browser",
-        "begin": {"path": "/api/freecode/device-login/start"},
-        "poll": {"path": "/api/freecode/device-login/status",
-                 "query": {"device_code": "session.device_code"}},
-        "cancel": {"path": "/api/freecode/device-login/cancel",
-                   "body": {"device_code": "session.device_code"}},
+        "begin": {"path": "/api/freecode/oauth/start"},
+        "poll": {"path": "/api/freecode/oauth/status",
+                 "query": {"state": "session.state"}},
     },
 }
 

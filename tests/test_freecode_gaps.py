@@ -65,7 +65,11 @@ class TestAddAccountFlow:
         assert "authorize" in keys
         flow = auth_flows.describe(spec)
         # 前端 pollBrowserAuth 只发 GET，声明成 POST 会永远等不到结果。
-        assert flow["poll"]["path"] == "/api/freecode/device-login/status"
+        # 2026-12-28：改成**授权码 + PKCE 回环回调** —— 浏览器登录完自己 302
+        # 回 `/callback`，没有「确认」按钮那一步；设备码接口仍然保留给公开注册页。
+        assert flow["begin"]["path"] == "/api/freecode/oauth/start"
+        assert flow["poll"]["path"] == "/api/freecode/oauth/status"
+        assert flow["poll"]["query"] == {"state": "session.state"}
 
     def test_declared_action_includes_invite(self):
         from admin.platform import registry

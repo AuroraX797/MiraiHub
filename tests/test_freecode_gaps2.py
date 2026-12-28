@@ -289,13 +289,18 @@ class TestReferralIntake:
 
         seen = {}
 
-        def fake_start(invite):
+        def fake_start(invite, **kwargs):
+            # 公开入口必须关掉「服务端替用户协议确认」（用的是运维自己的会话）
+            assert kwargs.get("auto_approve") is False
             seen.update(invite or {})
             return {
                 "device_code": "dc-public-test",
                 "user_code": "ABCD1234",
                 "verification_uri": "https://freecode.sh/activate?ref="
                                     + str((invite or {}).get("invite_code") or ""),
+                "verification_uri_complete": "https://freecode.sh/activate"
+                                             "?user_code=ABCD1234&ref="
+                                             + str((invite or {}).get("invite_code") or ""),
                 "expires_in": 600,
                 "interval": 5,
             }
@@ -307,7 +312,7 @@ class TestReferralIntake:
         monkeypatch.setattr(access_public, "register_session", lambda *a, **kw: "sid-test")
         out = fc_public.begin("device", object(), "1.2.3.4")
         assert seen["invite_code"] == "TESTREF12345"
+        # 优先带码的完整链接：用户不用手抄 8 位授权码
         assert out["auth_url"] == (
-            "https://freecode.sh/activate?ref=TESTREF12345")
+            "https://freecode.sh/activate?user_code=ABCD1234&ref=TESTREF12345")
         assert out["session"] == "sid-test"
-

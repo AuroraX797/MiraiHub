@@ -221,6 +221,10 @@ def _attempt(db, request, key, body: dict, *, model_hint: str = ""):
     """选号 + 租约 + 目录 + 组包。返回 `(plan, account)`。"""
     exclude: set[int] = set()
     last_error = None
+    #: 是否撞到过「在途名额占满」。单区平台只有这一条路能失败到这里，
+    #: 但它是**并发问题**，不是「没有号」—— 两者必须回不同状态码，
+    #: 否则排障会一路照着「设备授权导入」的文案去查账号（2026-12-26 现场）。
+    capacity_full = False
     for attempt_idx in range(MAX_ATTEMPTS):
         account = shared.select_account(
             db, storage=qwen_accounts.PLATFORM, realm="",
@@ -234,8 +238,11 @@ def _attempt(db, request, key, body: dict, *, model_hint: str = ""):
         if not shared.lease(account):
             # 租约失败 = 这一瞬间并发满了。**不是坏号**，不能加入 exclude
             # （那会把它从整轮里抹掉，随后又报「没有号」）。
+            # 等待窗口从 0.15s 放宽到 0.35s：窗口太短会让两路并发也必定失败，
+            # 而一次正常生成要 2~5 秒，0.3 秒内等不到释放。
+            capacity_full = True
             exclude.discard(account.id)
-            time.sleep(0.15)
+            time.sleep(0.35)
             continue
         try:
             data = qwen_accounts.ensure_token(db, account)
@@ -279,6 +286,12 @@ def _attempt(db, request, key, body: dict, *, model_hint: str = ""):
             continue
     if last_error is not None:
         raise last_error
+    if capacity_full:
+        raise shared.PlatformRejected(
+            429,
+            "千问办公当前并发已满（账号在途名额被占用），请稍后重试",
+            kind="rate_limit_error", code="account_capacity_full",
+            headers={"Retry-After": "2"})
     raise shared.PlatformRejected(
         503, "千问办公没有可用账号（请先在控制台完成设备授权导入并确认状态为启用）",
         kind="server_error", code="no_available_account",
@@ -682,6 +695,12 @@ async def chat_completions(request):
                 _bill(key, account, plan.get("model_name", ""), {},
                       request=request, error=exc.kind)
                 return _fail(exc)
+            except BaseException:
+                # 取消（客户端断开）/ 意外异常也必须归还名额。漏一次这个号就
+                # 永久少一个并发位，累积 3 次后所有请求都报「没有可用账号」，
+                # 而账号、余额、凭证全都正常 —— 2026-12-26 现场就是这个形态。
+                shared.release(account)
+                raise
             shared.release(account)
             shared.note_success(account)
             try:
@@ -748,6 +767,9 @@ async def messages(request):
                     public_platform=_public(request),
                     cool_seconds=_cool_seconds(exc.kind))
                 return _fail(exc)
+            except BaseException:
+                shared.release(account)
+                raise
             shared.release(account)
             shared.note_success(account)
             try:
@@ -803,6 +825,9 @@ async def responses(request):
                     public_platform=_public(request),
                     cool_seconds=_cool_seconds(exc.kind))
                 return _fail(exc)
+            except BaseException:
+                shared.release(account)
+                raise
             shared.release(account)
             shared.note_success(account)
             try:

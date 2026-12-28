@@ -480,6 +480,19 @@ MODEL_NAME_MAP: dict[str, dict[str, str]] = {
         "hy4-preview": "hy4-preview",
         "hy4-flash": "hy4-flash",
     },
+    # FreeCode（2026-12-28）：上游 id 只有 `free` / `muse-ember` 这种内部代号，
+    # 面板上于是显示成 `free-freecode` —— 用户看不出是哪个模型。
+    # 可读名与 `admin/platform/freecode/core/endpoints.py::READABLE_BY_ID`
+    # 是同一份映射（一致性由 tests/test_freecode_model_naming.py 守着）：
+    #   free        -> deepseek-v4.1-flash-1214  （DeepSeek 4.1 Flash 12-14）
+    #   muse-ember  -> muse-ember-1.1            （Muse Ember 1.1）
+    # 之后 `/v1/models` 给 `deepseek-v4.1-flash-1214`，控制台给
+    # `deepseek-v4.1-flash-1214-freecode`；反查（`alias_to_upstream`）会把
+    # 可读名还原成 `free` 再发上游。
+    "freecode": {
+        "free": "deepseek-v4.1-flash-1214",
+        "muse-ember": "muse-ember-1.1",
+    },
 }
 
 

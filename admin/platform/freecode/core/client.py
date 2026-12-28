@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 import uuid
 from urllib.parse import urlencode
@@ -80,6 +81,28 @@ def _classify(status: int, payload: dict, text: str) -> tuple[str, str, str]:
         kind = "request"
     if code in ("device_verification_required",):
         kind = "device"
+    return kind, code, message
+
+
+#: 上游「只认官方桌面端」的那条 403。**不是账号问题**：同号在桌面端能用，
+#: 纯 HTTP 调用（本网关）一律被拒（2026-12-28 实测：换版本号、换 surface、
+#: gzip 编码、换 token 来源都是同一条，见 `docs` 里的探针结论）。
+CLIENT_REQUIRED_CODE = "desktop_client_required"
+
+
+def classify_public(status: int, payload: dict, text: str) -> tuple[str, str, str]:
+    """`_classify` 的对外版本：把「需要桌面端」单独归一成一类。
+
+    为什么单独一类：这条必须**不换号、不冷却、不算号的错**。
+    它判的是「你不是官方客户端」，跟哪个号没关系 —— 当成 auth 错误处理的话，
+    每 10 分钟会把整个号池白撞一遍，还会把好号打进熔断。
+    """
+    kind, code, message = _classify(status, payload, text)
+    raw = str(payload.get("code") or "") if isinstance(payload, dict) else ""
+    if raw == CLIENT_REQUIRED_CODE or code == CLIENT_REQUIRED_CODE:
+        return ("client", CLIENT_REQUIRED_CODE,
+                "上游要求官方桌面端才能推理：%s（账号与令牌都正常，"
+                "额度/资料接口都能用；这条 403 判的是客户端类型）" % (message or raw))
     return kind, code, message
 
 
@@ -150,6 +173,107 @@ def poll_device_token(device_code_value: str, *, installation_id: str = "",
 
 
 # ---------------------------------------------------------------------------
+# 授权码（PKCE 回环回调）
+# ---------------------------------------------------------------------------
+def exchange_authorization_code(code: str, *, redirect_uri: str, code_verifier: str,
+                                installation_id: str = "", identity: str = "",
+                                dpop_jwk: dict | None = None) -> dict:
+    """`grant_type=authorization_code` 换票（与客户端同一套参数）。
+
+    `redirect_uri` 必须与 authorize 那一次**完全一致**，`code_verifier` 是
+    PKCE 的原始值（不是 challenge）—— 这两处写错上游只会回一句
+    `invalid_grant`，看不出是哪一处。
+    """
+    return _token_request({
+        "grant_type": "authorization_code",
+        "code": str(code or ""),
+        "redirect_uri": str(redirect_uri or ""),
+        "code_verifier": str(code_verifier or ""),
+        "client_id": endpoints.CLIENT_ID,
+        "resource": endpoints.api_origin(),
+    }, dpop_jwk=dpop_jwk, installation_id=installation_id, identity=identity)
+
+
+# ---------------------------------------------------------------------------
+# 网页端那两条（浏览器会话 Cookie 才能用）
+# ---------------------------------------------------------------------------
+def device_code_status(user_code: str, *, cookie: str) -> dict:
+    """`GET /api/auth/device?user_code=` —— 网页 /activate 的「校验授权码」。
+
+    返回 `{"user_code": "...", "status": "pending"}`；码不存在/过期时上游回 4xx。
+    """
+    url = endpoints.auth_origin() + endpoints.DEVICE_STATUS_PATH
+    headers = {"accept": "application/json", "cookie": str(cookie or "")}
+    headers.update(_browser_headers())
+    try:
+        with httpx.Client(timeout=AUTH_TIMEOUT, follow_redirects=False) as http:
+            response = http.get(url, params={"user_code": str(user_code or "")},
+                                headers=headers)
+    except httpx.HTTPError as exc:
+        raise UpstreamError("查询设备码失败：%s" % exc, kind="upstream") from None
+    payload = _json_of(response)
+    if response.status_code >= 400:
+        kind, code, message = _classify(response.status_code, payload, response.text)
+        raise UpstreamError(message or "查询设备码失败：HTTP %d" % response.status_code,
+                            status=response.status_code, kind=kind, code=code,
+                            detail=response.text[:300])
+    return payload
+
+
+def approve_device(user_code: str, *, cookie: str) -> dict:
+    """`POST /api/auth/device/approve` —— 网页上那一颗「Connect this computer」。
+
+    只认浏览器会话 Cookie（`Authorization` 头一律 403）。
+    """
+    url = endpoints.auth_origin() + endpoints.DEVICE_APPROVE_PATH
+    headers = {"accept": "application/json", "content-type": "application/json",
+               "cookie": str(cookie or ""),
+               "origin": "https://freecode.sh",
+               "referer": "https://freecode.sh/"}
+    headers.update(_browser_headers())
+    try:
+        with httpx.Client(timeout=AUTH_TIMEOUT, follow_redirects=False) as http:
+            response = http.post(url, json={"userCode": str(user_code or "")},
+                                 headers=headers)
+    except httpx.HTTPError as exc:
+        raise UpstreamError("确认设备失败：%s" % exc, kind="upstream") from None
+    payload = _json_of(response)
+    if response.status_code >= 400:
+        kind, code, message = _classify(response.status_code, payload, response.text)
+        raise UpstreamError(message or "确认设备失败：HTTP %d" % response.status_code,
+                            status=response.status_code, kind=kind, code=code,
+                            detail=response.text[:300])
+    return payload
+
+
+def deny_device(user_code: str, *, cookie: str) -> dict:
+    """`POST /api/auth/device/deny`（回收站：确认错了可以撤销）。"""
+    url = endpoints.auth_origin() + endpoints.DEVICE_DENY_PATH
+    headers = {"accept": "application/json", "content-type": "application/json",
+               "cookie": str(cookie or "")}
+    headers.update(_browser_headers())
+    with httpx.Client(timeout=AUTH_TIMEOUT, follow_redirects=False) as http:
+        response = http.post(url, json={"userCode": str(user_code or "")},
+                             headers=headers)
+    payload = _json_of(response)
+    if response.status_code >= 400:
+        kind, code, message = _classify(response.status_code, payload, response.text)
+        raise UpstreamError(message or "撤销确认失败：HTTP %d" % response.status_code,
+                            status=response.status_code, kind=kind, code=code)
+    return payload
+
+
+def _browser_headers() -> dict:
+    """网页端身份：上游对 `/api/auth/*` 的浏览器请求会看 UA/Origin。"""
+    return {
+        "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/140.0.0.0 Safari/537.36"),
+        "x-freecode-client": endpoints.CLIENT_ID,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 令牌刷新
 # ---------------------------------------------------------------------------
 def refresh(refresh_token: str, dpop_jwk: dict, *, installation_id: str = "",
@@ -199,9 +323,49 @@ def _token_request(form: dict, *, dpop_jwk: dict | None = None,
 # ---------------------------------------------------------------------------
 # 推理（Anthropic Messages）
 # ---------------------------------------------------------------------------
+#: 浏览器通道用的 UA（与网页端一致；桌面端 UA 会让上游走「桌面端鉴定」）
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+
+
+def _browser_infer_headers(cookie: str, *, stream: bool = False,
+                           conversation_id: str = "", prompt_id: str = "") -> dict:
+    """网页端推理头：**会话 Cookie** + 浏览器身份（不带走 DPoP）。
+
+    何时用：上游对「桌面端通道」要求官方客户端（`desktop_client_required`），
+    但网页端自己还在用同一套 `/inference/v1/messages`（只是用 Cookie 鉴权）。
+    手里有本机客户端/浏览器里的 `*.session_token` 时，走这条更通。
+    """
+    headers = {
+        "cookie": str(cookie or ""),
+        "content-type": "application/json",
+        "accept": "text/event-stream" if stream else "application/json",
+        "user-agent": BROWSER_UA,
+        "origin": "https://freecode.sh",
+        "referer": "https://freecode.sh/",
+        "x-freecode-surface": "web",
+        "x-freecode-version": endpoints.CLIENT_VERSION,
+        "x-freecode-platform": "win32" if sys.platform == "win32" else sys.platform,
+        "x-freecode-architecture": "x64" if sys.maxsize > 2 ** 32 else "ia32",
+        "x-freecode-conversation": conversation_id or str(uuid.uuid4()),
+        "x-freecode-conversation-created-at": str(int(time.time() * 1000)),
+        "x-freecode-prompt-id": prompt_id or str(uuid.uuid4()),
+    }
+    headers.update(EMBER_CAPABILITY_HEADER)
+    return headers
+
+
 def _infer_headers(access_token: str, dpop_jwk: dict, *, installation_id: str,
                    identity: str, conversation_id: str = "",
-                   prompt_id: str = "", stream: bool = False) -> dict:
+                   prompt_id: str = "", stream: bool = False,
+                   cookie: str = "") -> dict:
+    # 浏览器通道：上游对**网页端**用会话 Cookie 鉴权（无 Cookie 时回
+    # `401 {"error":"Sign in to continue."}`，而不是桌面端那句
+    # `desktop_client_required`）—— 2026-12-28 用 Safari/Edge 的 TLS 指纹实测到的。
+    if cookie:
+        return _browser_infer_headers(cookie, stream=stream,
+                                      conversation_id=conversation_id,
+                                      prompt_id=prompt_id)
     url = endpoints.api_origin() + endpoints.MESSAGES_PATH
     headers = protocol.client_headers(installation_id, identity=identity)
     headers.update({
@@ -223,12 +387,13 @@ def _infer_headers(access_token: str, dpop_jwk: dict, *, installation_id: str,
 
 def messages(body: dict, access_token: str, dpop_jwk: dict, *,
              installation_id: str = "", identity: str = "",
-             conversation_id: str = "", prompt_id: str = "") -> dict:
+             conversation_id: str = "", prompt_id: str = "",
+             cookie: str = "") -> dict:
     """非流式推理。返回上游原始 JSON（Anthropic 消息体）。"""
     url = endpoints.api_origin() + endpoints.MESSAGES_PATH
     headers = _infer_headers(access_token, dpop_jwk, installation_id=installation_id,
                              identity=identity, conversation_id=conversation_id,
-                             prompt_id=prompt_id)
+                             prompt_id=prompt_id, cookie=cookie)
     payload = dict(body or {})
     payload["stream"] = False
     try:
@@ -239,7 +404,7 @@ def messages(body: dict, access_token: str, dpop_jwk: dict, *,
     sync_clock(dict(response.headers))
     data = _json_of(response)
     if response.status_code >= 400:
-        kind, code, message = _classify(response.status_code, data, response.text)
+        kind, code, message = classify_public(response.status_code, data, response.text)
         raise UpstreamError(message or "推理失败：HTTP %d" % response.status_code,
                             status=response.status_code, kind=kind, code=code,
                             detail=response.text[:800])
@@ -251,17 +416,19 @@ def messages(body: dict, access_token: str, dpop_jwk: dict, *,
 
 async def messages_async(body: dict, access_token: str, dpop_jwk: dict, *,
                          installation_id: str = "", identity: str = "",
-                         conversation_id: str = "", prompt_id: str = "") -> dict:
+                         conversation_id: str = "", prompt_id: str = "",
+                         cookie: str = "") -> dict:
     """异步非流式推理（网关注入线程池前用它，避免阻塞事件循环）。"""
     return await asyncio.to_thread(
         messages, body, access_token, dpop_jwk,
         installation_id=installation_id, identity=identity,
-        conversation_id=conversation_id, prompt_id=prompt_id)
+        conversation_id=conversation_id, prompt_id=prompt_id, cookie=cookie)
 
 
 async def stream_messages(body: dict, access_token: str, dpop_jwk: dict, *,
                           installation_id: str = "", identity: str = "",
-                          conversation_id: str = "", prompt_id: str = ""):
+                          conversation_id: str = "", prompt_id: str = "",
+                          cookie: str = ""):
     """流式推理：逐事件 `yield (event, data)`，与上游 SSE 原样对齐。
 
     ## 为什么要解析成 (event, data) 而不是转发原始字节
@@ -272,7 +439,7 @@ async def stream_messages(body: dict, access_token: str, dpop_jwk: dict, *,
     url = endpoints.api_origin() + endpoints.MESSAGES_PATH
     headers = _infer_headers(access_token, dpop_jwk, installation_id=installation_id,
                              identity=identity, conversation_id=conversation_id,
-                             prompt_id=prompt_id, stream=True)
+                             prompt_id=prompt_id, stream=True, cookie=cookie)
     payload = dict(body or {})
     payload["stream"] = True
     timeout = httpx.Timeout(INFER_TIMEOUT, connect=CONNECT_TIMEOUT)
@@ -285,7 +452,7 @@ async def stream_messages(body: dict, access_token: str, dpop_jwk: dict, *,
                     data = json.loads(text)
                 except ValueError:
                     data = {}
-                kind, code, message = _classify(response.status_code, data, text)
+                kind, code, message = classify_public(response.status_code, data, text)
                 raise UpstreamError(message or "推理失败：HTTP %d" % response.status_code,
                                     status=response.status_code, kind=kind, code=code,
                                     detail=text[:800])

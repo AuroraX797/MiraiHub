@@ -352,10 +352,10 @@ def _fail_mapped(exc: client.UpstreamError, *,
                 "type": "content_filter",
                 "code": "content_blocked",
                 "message": (
-                    "上游内容风控拦截：系统提示词首行命中腾讯黑名单"
+                    "上游内容风控拦截：请求被腾讯上游以 4100406 拒绝"
                     "（与你的 API Key、Marvis 账号都无关，换号也没用）。"
-                    "网关已尝试把首行 `You are` 改写成 `You're` 仍被拦，"
-                    "说明命中的是别的形态，请把原始提示词首行发维护者。"
+                    "网关已把 system/developer 消息降级为 user 承载并对齐官方身份首行；"
+                    "若仍被拦，请把原始请求体发维护者排查。"
                     + ("上游原文：%s" % detail[:300] if detail else "")),
                 "upstream_account": False}},
             status_code=400)
@@ -2031,6 +2031,8 @@ def _prepare_body(body: dict, slot: str) -> dict:
       落到这里，所以只改这一处就覆盖三个入口。
     · 顶层 `system` 字段（Anthropic 形态）同样过一遍改写：`_sanitize_messages()`
       只遍历 messages，顶层字段是同一句触发串的另一条承载路径。
+    · **system/developer 消息降级成 user 并补官方首行**（2026-12-28 上游协议变化：
+      这类消息正文不以官方 Marvis 系统提示词开头就整条 403 4100406，改写法无效）。
     """
     out = dict(body)
     out["model"] = slot
@@ -2054,6 +2056,11 @@ def _prepare_body(body: dict, slot: str) -> dict:
     system_hits = _sanitize_top_level_system(out)
     if system_hits:
         logger.info("Marvis 内容风控指纹改写（顶层 system）| rules_hit=%d", system_hits)
+    # 2026-12-28 上游协议变化：messages[] 里的 system / developer 消息只要正文
+    # 不以上游官方 Marvis 系统提示词开头，就会整条 403 4100406（与内容无关，
+    # 改首行 `You are`→`You're` 无效）。处理：把 system/developer 降级为 user，
+    # 并在第一条系统消息正文前补官方身份首行；用户原有人设与规则原样保留。
+    out = _demote_system_messages(out)
     if "response_format" in out:
         shape, note = _normalize_response_format(out["response_format"])
         if note:
@@ -2066,6 +2073,66 @@ def _prepare_body(body: dict, slot: str) -> dict:
         opts = dict(out.get("stream_options") or {})
         opts["include_usage"] = True
         out["stream_options"] = opts
+    return out
+
+
+OFFICIAL_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
+
+
+def _demote_system_messages(body: dict) -> dict:
+    """system / developer 消息降级为 user，首条补官方身份首行；顶层 system 搬进 messages。
+
+    2026-12-28 直连实测：
+      · `role=system`/`developer` 且正文不以官方 Marvis 系统提示词开头 → 403 4100406；
+        短句、`You're` 改写、加 `#` 前缀都不行。
+      · 同样的正文改成 `role=user` 并补官方首行 `You are Marvis, Tencent's AI assistant.`
+        → 200，且模型遵守后续追加的人设（Mirai / 宝宝）。
+      · 顶层 `system` 字段上游不读，必须搬进 messages。
+    """
+    out = dict(body)
+    messages = out.get("messages")
+    if messages is None:
+        messages = []
+    if not isinstance(messages, list):
+        return out
+    changed = False
+    demoted: list = []
+    for message in messages:
+        if (isinstance(message, dict)
+                and str(message.get("role") or "") in ("system", "developer")):
+            content = message.get("content")
+            if isinstance(content, list):
+                flat = _flatten_content(content)
+                if flat is not None:
+                    content = flat
+            if isinstance(content, str):
+                if not content.startswith(OFFICIAL_FIRST_LINE):
+                    content = OFFICIAL_FIRST_LINE + "\n\n" + content
+            demoted.append(dict(message, role="user", content=content))
+            changed = True
+        else:
+            demoted.append(message)
+    messages = demoted
+    top = out.pop("system", None)
+    if isinstance(top, str) and top:
+        top_text = top
+    elif isinstance(top, list):
+        parts = [part if isinstance(part, str) else part["text"]
+                 for part in top
+                 if isinstance(part, str) or (isinstance(part, dict)
+                                              and isinstance(part.get("text"), str))]
+        top_text = "\n".join(parts)
+    else:
+        top_text = ""
+        if top is not None:
+            out["system"] = top
+    if top_text:
+        if not top_text.startswith(OFFICIAL_FIRST_LINE):
+            top_text = OFFICIAL_FIRST_LINE + "\n\n" + top_text
+        messages = [{"role": "user", "content": top_text}] + messages
+        changed = True
+    if changed:
+        out["messages"] = messages
     return out
 
 

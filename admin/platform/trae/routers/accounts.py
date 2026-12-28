@@ -394,210 +394,34 @@ def device_start(realm: str = "cn", request: Request = None,
 
 
 #: 授权完成后展示给用户的页面（不依赖前端框架，纯静态 HTML）
-_CALLBACK_PAGE = """<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} · MiraiHub</title>
-<style>
-  :root {{ color-scheme: light dark; }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; min-height: 100vh; display: flex; align-items: center;
-    justify-content: center; padding: 24px;
-    font: 15px/1.6 -apple-system, "Segoe UI", "PingFang SC", sans-serif;
-    background: {bg}; color: {fg};
-  }}
-  .card {{
-    width: 100%; max-width: 420px; text-align: center;
-    background: {surface}; border: 1px solid {border};
-    border-radius: 16px; padding: 40px 32px 32px;
-    box-shadow: 0 20px 50px rgba(0,0,0,.10);
-  }}
-  .icon {{
-    width: 64px; height: 64px; margin: 0 auto 20px; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-    background: {iconBg};
-  }}
-  .icon svg {{ width: 32px; height: 32px; stroke: {iconFg}; stroke-width: 2.5;
-    fill: none; stroke-linecap: round; stroke-linejoin: round; }}
-  h1 {{ margin: 0 0 10px; font-size: 19px; font-weight: 600; letter-spacing: .01em; }}
-  p {{ margin: 0; color: {muted}; font-size: 13.5px; }}
-  .detail {{
-    margin-top: 18px; padding: 12px 14px; border-radius: 10px;
-    background: {codeBg}; color: {muted}; font-size: 12px;
-    font-family: ui-monospace, Consolas, monospace; word-break: break-all;
-    text-align: left;
-  }}
-  .hint {{ margin-top: 20px; font-size: 12px; color: {subtle}; }}
-  .copy {{
-    margin-top: 22px; width: 100%; border: 0; cursor: pointer;
-    padding: 13px 18px; border-radius: 10px; font-size: 14.5px;
-    font-weight: 600; font-family: inherit; color: #fff;
-    background: {brand}; transition: filter .15s ease, transform .1s ease;
-  }}
-  .copy:hover {{ filter: brightness(1.08); }}
-  .copy:active {{ transform: scale(.985); }}
-  .copy.done {{ background: {okBg}; color: {okFg}; }}
-  .copy.err {{ background: {errBg}; color: {errFg}; }}
-  .steps {{ margin: 18px 0 0; padding-left: 20px; text-align: left;
-           color: {muted}; font-size: 13px; line-height: 1.9; }}
-  .steps li::marker {{ color: {brand}; font-weight: 700; }}
-  .url {{
-    margin-top: 14px; padding: 10px 12px; border-radius: 8px;
-    background: {codeBg}; border: 1px solid {border};
-    font-family: ui-monospace, Consolas, monospace; font-size: 11px;
-    color: {muted}; word-break: break-all; text-align: left;
-    max-height: 96px; overflow: auto;
-  }}
-  .tip {{ margin-top: 12px; font-size: 12px; color: {subtle}; }}
-</style></head>
-<body><div class="card">
-  <div class="icon">{icon}</div>
-  <h1>{title}</h1>
-  <p>{message}</p>
-  {detail}
-  {copy_block}
-  <p class="hint">{hint}</p>
-</div>
-<script nonce="{csp_nonce}">
-(function () {{
-  var btn = document.getElementById("copyBtn");
-  if (!btn) return;
-  var raw = btn.getAttribute("data-url") || "";
-  var fallback = document.getElementById("urlBox");
-
-  function flash(cls, text, back) {{
-    btn.classList.remove("done", "err");
-    btn.classList.add(cls);
-    btn.textContent = text;
-    setTimeout(function () {{
-      btn.classList.remove(cls);
-      btn.textContent = back;
-    }}, 2200);
-  }}
-
-  btn.addEventListener("click", function () {{
-    // 优先用 Clipboard API；它要求安全上下文（https 或 localhost）。
-    // 本页是 http://127.0.0.1，属于 localhost，通常可用；
-    // 万一被浏览器策略拒绝，就退回 execCommand 老办法。
-    function legacy() {{
-      try {{
-        var ta = document.createElement("textarea");
-        ta.value = raw;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.top = "-1000px";
-        document.body.appendChild(ta);
-        ta.select();
-        var ok = document.execCommand("copy");
-        document.body.removeChild(ta);
-        return ok;
-      }} catch (e) {{ return false; }}
-    }}
-    if (navigator.clipboard && navigator.clipboard.writeText) {{
-      navigator.clipboard.writeText(raw).then(function () {{
-        flash("done", "✓ 已复制，回控制台会自动填入", "复制这条链接");
-      }}).catch(function () {{
-        if (legacy()) {{
-          flash("done", "✓ 已复制，回控制台会自动填入", "复制这条链接");
-        }} else {{
-          flash("err", "复制失败，请手动选中下方链接", "复制这条链接");
-          if (fallback) fallback.style.outline = "2px solid #b91c1c";
-        }}
-      }});
-    }} else if (legacy()) {{
-      flash("done", "✓ 已复制，回控制台会自动填入", "复制这条链接");
-    }} else {{
-      flash("err", "当前浏览器不支持自动复制，请手动选中下方链接", "复制这条链接");
-      if (fallback) fallback.style.outline = "2px solid #b91c1c";
-    }}
-  }});
-}})();
-</script>
-</body></html>"""
-
-_ICON_OK = ('<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>')
-_ICON_FAIL = ('<svg viewBox="0 0 24 24"><path d="M18 6 6 18"/>'
-              '<path d="m6 6 12 12"/></svg>')
-
-
-def _callback_page(ok: bool, title: str, message: str, detail: str = "",
+def _callback_page(ok: bool | None, title: str, message: str, detail: str = "",
                    copy_url: str = "", hint: str = "") -> HTMLResponse:
-    """渲染授权结果页（跟随系统深浅色）。
+    """渲染授权结果页（**统一版式**，见 `admin/platform/callback_page.py`）。
 
-    `copy_url` 非空时渲染「一键复制」按钮 —— 服务器部署场景下，用户浏览器
-    落在 127.0.0.1 打不开，但**地址栏里那条 URL 带着完整授权码**。
-    与其让用户自己去地址栏选中复制（手机上几乎做不到），不如页面直接给按钮，
-    点一下就复制好，回控制台自动填进去。
+    原来这里自己维护一份白底蓝按钮的模板，与 LobsterAI / FreeCode 的回调页
+    三套并存 —— 同一个产品连着授权三个平台像换了三个软件。现在只剩文案在
+    这一层，样式与 CSP 都在共用渲染器里。
 
-    ## 安全（2026-11-24，S1）
+    `copy_url` 非空时仍渲染「一键复制」按钮（服务器部署场景：用户浏览器落在
+    127.0.0.1 打不开，但地址栏那条 URL 带完整授权码）。
 
-    这个页面挂在**未鉴权**的 `/api/trae/device/callback` 与 `/authorize` 上，
-    参数全部来自 URL。原来 `detail` 原样拼进 HTML（`?error=<img onerror=...>`
-    就是同源反射型 XSS），现在：
-      * `title` / `message` / `detail` / `hint` **全部 HTML 转义**，调用方只能传纯文本；
-      * 页面自带 CSP：脚本只允许本页带 nonce 的那一段内联脚本，不许外连、
-        不许被嵌套（server 中间件对 HTML 响应的 CSP 是 setdefault，不会覆盖这里）。
+    ## 安全（2026-11-24 S1，迁移后仍然成立）
+
+    这个页面挂在**未鉴权**回调上，参数全部来自 URL。共用渲染器对每个入参做
+    `html.escape`，并自带 CSP（只允许本页带 nonce 的内联脚本），
+    所以 `?error=<img onerror=…>` 这类反射没有落点。
     """
-    import html as _html
-    import secrets as _secrets
+    from admin.platform import callback_page
 
-    def esc(value) -> str:
-        return _html.escape(str(value or ""), quote=True)
-
-    if ok:
-        colors = dict(bg="#f6f7f9", fg="#111827", surface="#ffffff",
-                      border="#e5e7eb", muted="#6b7280", subtle="#9ca3af",
-                      iconBg="#dcfce7", iconFg="#15803d", codeBg="#f9fafb",
-                      brand="#2563eb", okBg="#dcfce7", okFg="#15803d",
-                      errBg="#fee2e2", errFg="#b91c1c")
-        icon = _ICON_OK
-    else:
-        colors = dict(bg="#f6f7f9", fg="#111827", surface="#ffffff",
-                      border="#fecaca", muted="#6b7280", subtle="#9ca3af",
-                      iconBg="#fee2e2", iconFg="#b91c1c", codeBg="#fef2f2",
-                      brand="#2563eb", okBg="#dcfce7", okFg="#15803d",
-                      errBg="#fee2e2", errFg="#b91c1c")
-        icon = _ICON_FAIL
-
-    copy_block = ""
-    if copy_url:
-        # 用 html.escape 防止 URL 里的引号/尖括号打断属性
-        safe = esc(copy_url)
-        copy_block = (
-            '<button id="copyBtn" class="copy" type="button" '
-            'data-url="%s">复制这条链接</button>'
-            '<ol class="steps">'
-            '<li>点上面的按钮，链接会复制到剪贴板</li>'
-            '<li>回到控制台，链接会<b>自动填入</b>授权弹窗</li>'
-            '<li>若没有自动填入，到输入框里手动粘贴即可</li>'
-            '</ol>'
-            '<div id="urlBox" class="url">%s</div>'
-            '<p class="tip">复制失败时，可以手动选中上面这段文字。</p>'
-            % (safe, safe)
-        )
-
-    csp_nonce = _secrets.token_urlsafe(16)
-    html_out = _CALLBACK_PAGE.format(
-        title=esc(title), message=esc(message), icon=icon,
-        detail=(f'<div class="detail">{esc(detail)}</div>' if detail else ""),
-        copy_block=copy_block,
-        hint=esc(hint or "这个页面可以关闭了，回到控制台会看到结果。"),
-        csp_nonce=csp_nonce,
-        bg=colors["bg"], fg=colors["fg"], surface=colors["surface"],
-        border=colors["border"], muted=colors["muted"],
-        subtle=colors["subtle"], iconBg=colors["iconBg"],
-        iconFg=colors["iconFg"], codeBg=colors["codeBg"],
-        brand=colors["brand"], okBg=colors["okBg"], okFg=colors["okFg"],
-        errBg=colors["errBg"], errFg=colors["errFg"])
-    csp = ("default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; "
-           "img-src data:; base-uri 'none'; form-action 'none'; "
-           "frame-ancestors 'none'" % csp_nonce)
-    return HTMLResponse(html_out, status_code=200, headers={
-        "Content-Security-Policy": csp,
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-    })
+    return callback_page.render(
+        ok=ok,
+        title=title,
+        message=message,
+        platform="Trae",
+        detail=detail,
+        copy_url=copy_url,
+        hint=hint or "这个页面可以关闭了，回到控制台会看到结果。",
+    )
 
 
 def _parse_trae_callback(query: dict) -> dict:
@@ -701,7 +525,7 @@ def device_callback(request: Request, code: str = "", state: str = "",
         # 给出复制按钮，并说清下一步，而不是让用户以为白授权了一次。
         if real_code and current_url:
             return _callback_page(
-                False, "还差一步：把这条链接交给服务器",
+                None, "还差一步：把这条链接交给服务器",
                 "授权本身已经成功，但服务器没能把这次回调对应到授权会话"
                 "（可能落在了你自己电脑上，或上游没有带回会话标识）。",
                 detail="",

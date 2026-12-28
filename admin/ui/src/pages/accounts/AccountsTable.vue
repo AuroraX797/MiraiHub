@@ -96,6 +96,22 @@ function renderAccount(row: TableRow): VNodeChild {
     sub.push(h('span', { class: 'acc-cell__sep', 'aria-hidden': 'true' }, '·'))
     sub.push(h(TitleTip, { content: String((item.domain) ?? '') }, { default: () => h('span', { class: 'acc-cell__domain' }, item.domain) }))
   }
+  // 套餐 + 到期：原来只在详情抽屉里有，列表里一眼看不出「这个号还剩多久」。
+  // 上游给了才显示（`plan` / `plan_expires_at`），没给就什么都不加 —— 不编。
+  if (item.plan) {
+    sub.push(h('span', { class: 'acc-cell__sep', 'aria-hidden': 'true' }, '·'))
+    sub.push(h('span', { class: 'acc-cell__plan' }, item.plan))
+  }
+  const planExpiry = toDate(item.planExpiresAt)
+  if (planExpiry) {
+    const p = beijingParts(planExpiry)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    sub.push(h('span', { class: 'acc-cell__sep', 'aria-hidden': 'true' }, '·'))
+    sub.push(h(TitleTip, { content: fmtFullTime(planExpiry) }, {
+      default: () => h('span', { class: 'acc-cell__plan' },
+        `到期 ${pad(p.mo)}-${pad(p.d)} ${pad(p.h)}:${pad(p.mi)}`),
+    }))
+  }
   // 注册时间：批量屯号时最要紧的就是「哪一批是几点建的」。
   // 单独成列（`renderCreatedAt`），**不要**塞进副行 —— 副行已经有 UID + 域名，
   // 再加一段会被省略号吃掉，实测用户根本看不到。

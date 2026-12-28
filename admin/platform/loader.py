@@ -38,8 +38,21 @@ BUILTIN = (
     #   qwenwork 千问办公——设备流授权 + COSY 签名，与 Qoder 同一套签名栈
     "admin.platform.dumate",
     "admin.platform.qwenwork",
-    # 2026-12-25：freecode.sh 桌面客户端（DPoP + 机器身份，上游只有 Anthropic 协议）
-    "admin.platform.freecode",
+)
+
+#: **主动停用**的平台：代码保留、账号数据保留，但不装配。
+#:
+#: 跟「忘了登记」区分开 —— `_warn_unregistered()` 不会为这些喊 warn，
+#: 因为它们是有意下线的。恢复时把这个 id 从 `PAUSED` 删掉、加回 `BUILTIN` 即可。
+PAUSED: tuple[str, ...] = (
+    # 2026-12-28 下线：桌面端推理接口 `/api/workspace/inference/v1/messages`
+    # 对任何外部 HTTP 客户端恒 403 `desktop_client_required`（换 TLS 指纹、
+    # HTTP/2、版本号、全部 x-freecode-* 头、真实机器身份都没用）。
+    # 备用路径是网页通道（Cookie + /prompt + WebSocket），但那是**二层封装**：
+    # 云端每轮注入 ~9.8k tokens 系统提示，能力明显弱于客户端；
+    # 工具调用靠 `<<<RELAY>>>` 纯文本中继，成功率只有 ~50%（靠重试兜）。
+    # 结论：客户端那条没真正打通之前，不对外提供这个平台。
+    "freecode",
 )
 
 _loaded: list[str] = []
@@ -64,13 +77,20 @@ def _packages() -> list[str]:
     except Exception as exc:  # noqa: BLE001 - 插件目录不可用不能挡住内建平台
         logger.warning("扫描已安装插件失败（只装配内建平台）：%s", exc)
     for module_name in BUILTIN:
-        if module_name.rsplit(".", 1)[-1] in overridden:
+        package_id = module_name.rsplit(".", 1)[-1]
+        if package_id in PAUSED:
+            _skipped[module_name] = "已主动停用（见 loader.PAUSED）"
+            continue
+        if package_id in overridden:
             logger.info("内建平台 %s 已被插件覆盖：装配 plugins/ 下的那份",
-                        module_name.rsplit(".", 1)[-1])
+                        package_id)
             continue
         modules.append(module_name)
     for pid in sorted(overridden):
         module = "admin.platform.%s" % pid
+        if pid in PAUSED:
+            _skipped[module] = "已主动停用（见 loader.PAUSED）"
+            continue
         if module not in modules:
             modules.append(module)
     return modules
@@ -136,7 +156,8 @@ def _warn_unregistered() -> None:
         import admin.platform as _pkg
     except Exception:  # noqa: BLE001 - 探测失败不影响装配
         return
-    registered = {name.rsplit(".", 1)[-1] for name in BUILTIN}
+    # `PAUSED` 也算「已登记」：它们是有意下线的，不该每分钟喊一次 warn。
+    registered = {name.rsplit(".", 1)[-1] for name in BUILTIN} | set(PAUSED)
     try:
         from admin.platform import plugin as _plugin
 
@@ -174,6 +195,19 @@ def _warn_unregistered() -> None:
 def status() -> dict:
     return {"loaded": list(_loaded), "failed": dict(_failures),
             "skipped": dict(_skipped)}
+
+
+def record_failure(module_name: str, exc: BaseException, *, reason: str | None = None) -> None:
+    """把一个"在别处装配失败"的平台登记进 `failed`，供 `/api/platforms` 排障。
+
+    为什么需要它：平台也可能在 `loader` 之外被直接 import（`admin/server.py`
+    的启动钩子要调 marvis 的出口闸门）。那条路径上的失败原来只会打一行日志，
+    控制台看到的仍是「平台列在那里但所有接口 404/500」，两边对不上。
+    登记之后：控制台能表明原因，接口侧也会明确回 503（平台不可用）。
+    """
+    detail = reason or "%s: %s" % (type(exc).__name__, exc)
+    _failures[module_name] = detail
+    _skipped.pop(module_name, None)
 
 
 def reload_platforms() -> dict:

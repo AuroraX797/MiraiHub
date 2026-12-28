@@ -28,11 +28,12 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 
 from starlette.responses import JSONResponse, StreamingResponse
 
 from admin.platform import shared
-from admin.platform.freecode.core import bridge, client, endpoints
+from admin.platform.freecode.core import bridge, client, endpoints, toolbridge, webchat
 from admin.platform.freecode.services import accounts as fa
 
 logger = logging.getLogger("admin.platform.freecode.gateway")
@@ -215,6 +216,119 @@ def _anthropic_to_responses(data: dict, model: str) -> dict:
     }
 
 
+#: 浏览器通道的会话 Cookie 缓存（读本机 Chromium 配置里的 freecode.sh 会话）。
+#:
+#: 为什么需要这条通道：上游把「桌面端」推理锁在官方客户端上
+#: （403 desktop_client_required），但网页端自己还在用同一个
+#: `/inference/v1/messages` —— 只是用**会话 Cookie**鉴权
+#: （无 Cookie 回 `401 Sign in to continue.`，2026-12-28 实测）。
+#: 桌面客户端/浏览器常驻时 Cookie 库是独占的，读不到就退回原逻辑。
+_COOKIE_STATE = {"value": "", "at": 0.0}
+COOKIE_TTL = 600.0
+
+
+def _browser_cookie(force: bool = False) -> str:
+    """本机可用的 freecode.sh 会话 Cookie（读不到就是空串，不抛）。"""
+    now = time.time()
+    if not force and _COOKIE_STATE["value"] \
+            and now - float(_COOKIE_STATE["at"] or 0) < COOKIE_TTL:
+        return str(_COOKIE_STATE["value"])
+    value = ""
+    try:
+        from admin.platform.freecode.core import browser as fc_browser
+
+        found = fc_browser.session_cookie()
+        value = str(found.get("cookie") or "")
+        if not value:
+            logger.debug("FreeCode 没有可用的浏览器会话：%s", found.get("reason"))
+    except Exception:  # noqa: BLE001 - 读 Cookie 失败只是没有这条通道
+        logger.debug("FreeCode 读取浏览器会话失败", exc_info=True)
+    _COOKIE_STATE.update({"value": value, "at": now})
+    return value
+
+
+def _forget_cookie() -> None:
+    _COOKIE_STATE.update({"value": "", "at": 0.0})
+
+
+def _web_prompt_text(payload: dict) -> str:
+    """把 Anthropic 请求体压成一段纯文本（网页通道只收 text）。
+
+    带 tools 时 `_attempt` 已经用 `toolbridge.build_prompt()` 构造好并塞进
+    `_web_prompt`（含 `<<<RELAY>>>` 协议说明 + 别名表），直接用它。
+    """
+    prepared = payload.get("_web_prompt")
+    if isinstance(prepared, str) and prepared.strip():
+        return prepared
+    parts: list[str] = []
+    system = payload.get("system")
+    if isinstance(system, str) and system.strip():
+        parts.append(system.strip())
+    elif isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and block.get("text"):
+                parts.append(str(block["text"]).strip())
+    for message in payload.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "user")
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        else:
+            text = "".join(str(block.get("text") or "")
+                           for block in content or []
+                           if isinstance(block, dict) and block.get("type") == "text")
+        if text.strip():
+            parts.append("%s: %s" % (role, text.strip()))
+    return "\n\n".join(parts).strip()
+
+
+def _web_anthropic(result: dict, payload: dict, echoed: str) -> dict:
+    """webchat 的结果 → Anthropic Messages 形状（后续再折算成 chat/responses）。
+
+    正文里若有 `<<<RELAY>>>` 指令块，摘出来转成 `tool_use` —— 这样后续的
+    `bridge.anthropic_to_openai` 就能把它变成标准的 `tool_calls`。
+    """
+    usage = result.get("usage") or {}
+    alias_to_orig = _alias_map(payload)
+    clean, calls = toolbridge.parse_tool_calls(str(result.get("text") or ""),
+                                               alias_to_orig)
+    content: list[dict] = []
+    reasoning = str(result.get("reasoning") or "")
+    if reasoning:
+        content.append({"type": "thinking", "thinking": reasoning})
+    if clean:
+        content.append({"type": "text", "text": clean})
+    for call in calls:
+        try:
+            args = json.loads(call["function"]["arguments"] or "{}")
+        except ValueError:
+            args = {}
+        content.append({"type": "tool_use", "id": call["id"],
+                        "name": call["function"]["name"],
+                        "input": args if isinstance(args, dict) else {}})
+    if not content:
+        content.append({"type": "text", "text": ""})
+    return {
+        "id": str(result.get("message_id") or ("msg_" + uuid.uuid4().hex)),
+        "type": "message", "role": "assistant",
+        "model": echoed or str(payload.get("model") or ""),
+        "content": content,
+        "stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None,
+        "usage": {"input_tokens": int(usage.get("prompt_tokens") or 0),
+                  "output_tokens": int(usage.get("completion_tokens") or 0)},
+    }
+
+
+def _alias_map(payload: dict) -> dict[str, str]:
+    """从 payload 里取「别名 → 原名」表（`_attempt` 构造 prompt 时挂上去的）。"""
+    reverse = payload.get("_tool_aliases")
+    if isinstance(reverse, dict):
+        return {str(k): str(v) for k, v in reverse.items()}
+    return {}
+
+
 def _attempt(db, request, key, body: dict, realm: str, kind: str, *, stream: bool = False):
     """选号 → 上游调用 → 成功计数。返回 `(payload, account, started)`。
 
@@ -242,6 +356,7 @@ def _attempt(db, request, key, body: dict, realm: str, kind: str, *, stream: boo
             jwk = data.get("dpop_jwk") or {}
             install = str(data.get("installation_id") or "")
             identity = str(data.get("identity") or "")
+            cookie = _browser_cookie()
             if kind == "messages":
                 payload = _anthropic_body(body, stream=stream)
             elif kind == "responses":
@@ -252,13 +367,53 @@ def _attempt(db, request, key, body: dict, realm: str, kind: str, *, stream: boo
                 if dropped:
                     logger.info("FreeCode /chat/completions 丢弃无对应字段：%s",
                                 ", ".join(dropped))
-            if stream:
-                payload["stream"] = True
-                return ("stream", payload, account, started,
-                        token, jwk, install, identity, echoed)
-            raw = client.messages(payload, token, jwk, installation_id=install,
-                                  identity=identity)
-            shared.note_success(account)
+            web_cookie = str(data.get("web_cookie") or "")
+            if web_cookie:
+                # 网页通道：Cookie + /prompt + WebSocket（桌面端被拒后的正路）
+                # 工具调用靠纯文本 `<<<RELAY>>>` 协议（见 core/toolbridge.py）
+                prompt_text, orig_to_alias = toolbridge.build_prompt(payload)
+                payload["_web_prompt"] = prompt_text
+                payload["_tool_aliases"] = {alias: orig
+                                            for orig, alias in orig_to_alias.items()}
+                if len(prompt_text) > webchat.MAX_PROMPT_CHARS:
+                    logger.warning(
+                        "FreeCode 网页通道 prompt 超长（%d > %d），将按段落分片；"
+                        "带工具时上下文会被截断", len(prompt_text),
+                        webchat.MAX_PROMPT_CHARS)
+                if stream:
+                    payload["stream"] = True
+                    # 元组形状必须与桌面通道一致（_stream 统一解包），
+                    # 首元素标记 web，cookie 放在最后一位。
+                    return ("web", payload, account, started, "", {}, "", "",
+                            echoed, web_cookie)
+                # 带工具时上游**约 50% 概率**不走中继（改说「我无法访问你磁盘」或
+                # 误触原生工具空回），实测四种措辞都压不住，只能重试。
+                # 不带工具就一次到位，别白白多花 10 秒。
+                wants_tools = bool(payload.get("tools")) and str(
+                    (payload.get("tool_choice") or {}).get("type") or "auto") != "none"
+                tries = 3 if wants_tools else 1
+                raw = None
+                for round_index in range(tries):
+                    result = webchat.chat(web_cookie, _web_prompt_text(payload),
+                                          model=str(payload.get("model") or "free"))
+                    _clean, calls = toolbridge.parse_tool_calls(
+                        str(result.get("text") or ""), _alias_map(payload))
+                    if calls or round_index + 1 >= tries:
+                        raw = _web_anthropic(result, payload, echoed)
+                        if wants_tools and not calls:
+                            logger.info(
+                                "FreeCode 重试 %d 次仍未拿到中继指令，按纯文本返回", tries)
+                        break
+                    logger.info("FreeCode 第 %d 次没拿到中继指令，重试", round_index + 1)
+                shared.note_success(account)
+            else:
+                if stream:
+                    payload["stream"] = True
+                    return ("stream", payload, account, started,
+                            token, jwk, install, identity, echoed, cookie)
+                raw = client.messages(payload, token, jwk, installation_id=install,
+                                      identity=identity, cookie=cookie)
+                shared.note_success(account)
             if kind == "messages":
                 raw["model"] = echoed or str(raw.get("model") or "")
                 return raw, account, started
@@ -270,6 +425,18 @@ def _attempt(db, request, key, body: dict, realm: str, kind: str, *, stream: boo
             raise
         except client.UpstreamError as exc:
             shared.release(account)
+            if exc.kind == "client":
+                # 上游要求官方桌面端。如果这次带的正是浏览器 Cookie，说明
+                # 会话可能过期了 —— 清缓存，下一拍重读本机配置。
+                _forget_cookie()
+                # 判的是**客户端类型**，跟这个号无关。
+                # 不冷却、不记错、不换号 —— 换号只会把整个池子白撞一遍。
+                shared.note_failure(
+                    db, account, kind=exc.kind, detail=exc.detail or exc.message,
+                    status=exc.status, model=model, public_platform=PUBLIC,
+                    cool_seconds=0, count_error=False)
+                last_error = exc
+                break
             shared.note_failure(
                 db, account, kind=exc.kind, detail=exc.detail or exc.message,
                 status=exc.status, model=model, public_platform=PUBLIC,
@@ -290,6 +457,11 @@ def _attempt(db, request, key, body: dict, realm: str, kind: str, *, stream: boo
             last_error = client.UpstreamError(str(exc), kind="network")
             exclude.add(int(account.id or 0))
     if last_error is not None:
+        if last_error.kind == "client":
+            raise shared.PlatformRejected(
+                403, last_error.message, kind="client",
+                code=client.CLIENT_REQUIRED_CODE,
+                headers={"X-MiraiHub-Hint": "desktop-client-required"})
         raise last_error
     raise shared.PlatformRejected(
         503, "FreeCode 没有可用账号（先在控制台「导入本机登录态」或扫码授权）",
@@ -347,6 +519,214 @@ def _sse_event(name: str, payload: dict) -> bytes:
             + b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n")
 
 
+async def _web_stream_events(payload: dict, cookie: str, kind: str,
+                             echoed: str, model: str):
+    """网页通道**真流式**：上游 `delta` 帧一到就转发，不再等整段生成完。
+
+    实测上游每 ~200ms 推一个 `{"type":"delta","part":"text","text":…}`，首帧
+    （从 `/prompt` 算起）4~11 秒 —— 那 4~11 秒是云端 agent 注入 ~9.8k tokens
+    系统提示的 prefill 成本，绕不过去；能省掉的是「生成完再吐」那一段。
+
+    `part == "reasoning"` 的帧映射成 OpenAI 的 `reasoning_content` /
+    Anthropic 的 `thinking_delta`；`free` 模型实测不产生，留通道给别的模型。
+    """
+    loop = asyncio.get_running_loop()
+    fallback_id = "msg_" + uuid.uuid4().hex
+    alias_map = _alias_map(payload)
+    wants_tools = bool(payload.get("tools")) and str(
+        (payload.get("tool_choice") or {}).get("type") or "auto") != "none"
+    translator = bridge.AnthropicToOpenAiStream(echoed) if kind == "chat" else None
+
+    def frames(name: str, data: dict):
+        """统一出口：Anthropic 事件 → 三种对外协议。"""
+        if kind == "messages":
+            return [_sse_event(name, data)]
+        if kind == "chat":
+            return [_sse(chunk) for chunk in translator.feed(name, data)]
+        # Responses：只翻译文本增量，reasoning 没有对应的官方事件
+        delta = data.get("delta") or {}
+        if name == "content_block_delta" and delta.get("type") == "text_delta":
+            return [_sse({"type": "response.output_text.delta",
+                          "delta": delta.get("text", "")})]
+        if name == "message_start":
+            return [_sse({"type": "response.created", "response": {
+                "id": fallback_id, "object": "response", "status": "in_progress"}})]
+        return []
+
+    def opening() -> list:
+        """开场帧。**延迟到决定要发内容时才发** —— 重试时客户端不能看到两份开场。"""
+        return (frames("message_start", {
+                    "type": "message_start", "message": {
+                        "id": fallback_id, "type": "message", "role": "assistant",
+                        "model": echoed or model,
+                        "content": [], "stop_reason": None, "stop_sequence": None,
+                        "usage": {"input_tokens": 0, "output_tokens": 0}}})
+                + frames("content_block_start", {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""}}))
+
+    def emit_text(text: str) -> list:
+        return frames("content_block_delta", {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}})
+
+    # 带工具时上游约 50% 概率不走中继（改说「我无法访问你磁盘」）。这里在
+    # **还没往客户端发任何东西之前**先缓冲一段，确认不是拒绝再开始发 ——
+    # 判定失败就整轮重来，客户端感知不到。
+    tries = 3 if wants_tools else 1
+    relay = toolbridge.RelayFilter()
+    result: dict = {}
+    opened = False
+    carried = ""
+    reason_parts: list[str] = []
+
+    for round_index in range(tries):
+        queue: "asyncio.Queue" = asyncio.Queue()
+        box: dict = {}
+
+        def on_delta(chunk: str, part: str, _q=queue) -> None:
+            loop.call_soon_threadsafe(_q.put_nowait, (part, chunk))
+
+        def worker(_q=queue, _box=box) -> None:
+            try:
+                _box["result"] = webchat.chat(
+                    cookie, _web_prompt_text(payload),
+                    model=str(payload.get("model") or "free"), on_delta=on_delta)
+            except BaseException as exc:  # noqa: BLE001 - 原样抛给生成器
+                _box["error"] = exc
+            finally:
+                try:
+                    loop.call_soon_threadsafe(_q.put_nowait, None)
+                except Exception:  # noqa: BLE001 - 事件循环已关就放弃
+                    pass
+
+        task = asyncio.create_task(asyncio.to_thread(worker))
+        relay = toolbridge.RelayFilter()
+        buffer = ""
+        decided = False
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                part, chunk = item
+                if part == "reasoning":
+                    if not decided:
+                        reason_parts.append(chunk)
+                        continue
+                    if kind == "chat":
+                        yield _sse({"choices": [{"index": 0, "delta":
+                                                 {"reasoning_content": chunk}}]})
+                    else:
+                        for piece in frames("content_block_delta", {
+                                "type": "content_block_delta", "index": 0,
+                                "delta": {"type": "thinking_delta",
+                                          "thinking": chunk}}):
+                            yield piece
+                    continue
+                visible = relay.feed(chunk)
+                if not visible:
+                    continue
+                if not decided:
+                    buffer += visible
+                    # 出现中继块，或正文已经长到不像拒绝 → 定下来开始发
+                    if relay.blocks or len(buffer) >= 400:
+                        decided = True
+                        if not opened:
+                            opened = True
+                            for piece in opening():
+                                yield piece
+                        for piece in emit_text(buffer):
+                            yield piece
+                        buffer = ""
+                    continue
+                for piece in emit_text(visible):
+                    yield piece
+        finally:
+            try:
+                await task
+            except Exception:  # noqa: BLE001 - 错误在下面统一抛
+                pass
+
+        result = box.get("result") or {}
+        if box.get("error") is not None and not result:
+            raise box["error"]
+        if relay.blocks or decided or not wants_tools or round_index + 1 >= tries:
+            break
+        reason_parts.clear()
+        logger.info("FreeCode 流式第 %d 轮没拿到中继指令（模型这次没走工具），重试",
+                    round_index + 1)
+    carried = buffer
+
+    usage = result.get("usage") or {}
+    input_tokens = int(usage.get("prompt_tokens") or 0)
+    output_tokens = int(usage.get("completion_tokens") or 0)
+    message_id = str(result.get("message_id") or fallback_id)
+    text = str(result.get("text") or "")
+
+    # 整轮都没决定（短正文/纯工具调用）→ 现在补开场
+    if not opened:
+        opened = True
+        for piece in opening():
+            yield piece
+        if carried:
+            for piece in emit_text(carried):
+                yield piece
+            carried = ""
+    if reason_parts:
+        thought = "".join(reason_parts)
+        if kind == "chat":
+            yield _sse({"choices": [{"index": 0, "delta":
+                                     {"reasoning_content": thought}}]})
+        else:
+            for piece in frames("content_block_delta", {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": thought}}):
+                yield piece
+
+    # 收尾前把过滤器里残留的正文吐出去
+    tail_text = relay.flush()
+    if tail_text:
+        for piece in emit_text(tail_text):
+            yield piece
+
+    # —— 收尾 ——
+    for piece in frames("content_block_stop", {
+            "type": "content_block_stop", "index": 0}):
+        yield piece
+
+    # 中继块 → 工具调用块（index 从 1 起，0 是正文）
+    calls = relay.tool_inputs(alias_map) if relay.blocks else []
+    for offset, (name, args) in enumerate(calls, start=1):
+        call_id = "toolu_" + uuid.uuid4().hex[:20]
+        for piece in frames("content_block_start", {
+                "type": "content_block_start", "index": offset,
+                "content_block": {"type": "tool_use", "id": call_id,
+                                  "name": name, "input": {}}}):
+            yield piece
+        for piece in frames("content_block_delta", {
+                "type": "content_block_delta", "index": offset,
+                "delta": {"type": "input_json_delta",
+                          "partial_json": json.dumps(args, ensure_ascii=False)}}):
+            yield piece
+        for piece in frames("content_block_stop", {
+                "type": "content_block_stop", "index": offset}):
+            yield piece
+    for piece in frames("message_delta", {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use" if calls else "end_turn",
+                      "stop_sequence": None},
+            "usage": {"output_tokens": output_tokens}}):
+        yield piece
+    for piece in frames("message_stop", {"type": "message_stop"}):
+        yield piece
+    if kind == "responses":
+        yield _sse({"type": "response.completed", "response": {
+            "id": message_id, "object": "response", "status": "completed",
+            "output_text": text,
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens}}})
+
+
 async def _stream(body: dict, request, kind: str):
     """真流式：边读上游边发，收尾补终帧 + 记账。"""
     from admin.db import SessionLocal
@@ -366,20 +746,31 @@ async def _stream(body: dict, request, kind: str):
     except client.UpstreamError as exc:
         db.close()
         return _fail(exc)
-    _, payload, account, started, token, jwk, install, identity, echoed = prepared
+    (_, payload, account, started, token, jwk, install, identity, echoed,
+     *rest) = prepared
+    # 老形状是 9 元组（没有 cookie 通道）；这里两种都接
+    cookie = str(rest[0] if rest else "")
 
     async def generator():
         error = ""
+        if prepared[0] == "web":
+            # 网页通道没有增量事件（只有最终一条 assistant 消息），
+            # 这里把整段文本拆成多个 delta 合成为标准 SSE —— 客户端看到的是
+            # 正常的流，只是首帧要等整段生成完。
+            async for piece in _web_stream_events(payload, cookie, kind, echoed, model):
+                yield piece
+            return
         translator = bridge.AnthropicToOpenAiStream(echoed) if kind == "chat" else None
         state = {"token": token, "jwk": jwk, "install": install,
-                 "identity": identity, "emitted": 0}
+                 "identity": identity, "emitted": 0, "cookie": cookie}
         try:
             for _reconnect in range(2):
                 try:
                     async for name, data in client.stream_messages(
                             payload, state["token"], state["jwk"],
                             installation_id=state["install"],
-                            identity=state["identity"]):
+                            identity=state["identity"],
+                            cookie=state.get("cookie") or ""):
                         state["emitted"] += 1
                         if name == "message_start":
                             usage.update(((data or {}).get("message") or {})

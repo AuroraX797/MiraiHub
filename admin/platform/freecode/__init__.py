@@ -22,12 +22,14 @@ OSCrypt（DPAPI 包裹的 AES-256-GCM）加密。**我们能读它** —— 所�
     __init__.py            平台声明 + install()（幂等）
     gateway.py             /v1/*（chat 翻译 / messages 原生 / responses 折算）
     platform_gateway.py    Gateway 契约（账号池 / 任务 / 探测 / 卡片）
-    core/endpoints.py      主机、路径、模型目录
-    core/paths.py          客户端安装目录与登录态位置
-    core/protocol.py       DPoP 签名、机器身份、OSCrypt 解密
-    core/client.py         HTTP（令牌 / 推理 / SSE）
+    core/endpoints.py      主机、路径、模型目录（上游 id ↔ 可读名）
+    core/paths.py          客户端安装目录、登录态、机器身份缓存位置
+    core/protocol.py       DPoP 签名、机器身份（并行 + 落盘）、OSCrypt 解密
+    core/browser.py        本机浏览器里的 freecode.sh 会话 Cookie（协议确认用）
+    core/confirm.py        持久浏览器会话（CDP）自动点掉「connect and continue」
+    core/client.py         HTTP（令牌 / 推理 / SSE / 设备码状态与确认）
     core/bridge.py         OpenAI ⟷ Anthropic 请求响应与流式翻译
-    services/accounts.py   凭证、续签、本机导入、设备码登录
+    services/accounts.py   凭证、续签、本机导入、设备码登录（后台轮询）
     routers/accounts.py    /api/freecode/*
 """
 from __future__ import annotations
@@ -84,6 +86,15 @@ def install() -> None:
         "quota_unit_label": "%",
         },
     ))
+    # 机器身份（x-freecode-machine-identity）要跑 5 个外部进程算硬件快照，
+    # 冷启动约 4 秒（并行后）。这里提前在后台算好并落盘，别让第一个点
+    # 「授权登录」的用户等在那儿 —— 那正是「发起授权链接太慢」的现场。
+    try:
+        from admin.platform.freecode.core import protocol as _protocol
+
+        _protocol.prewarm()
+    except Exception:  # noqa: BLE001 - 预热失败不影响任何功能
+        logger.debug("FreeCode 机器身份预热启动失败", exc_info=True)
     logger.debug("FreeCode 平台已登记")
 
 
@@ -94,3 +105,17 @@ def mount_routers() -> list:
     from admin.platform.freecode.routers import accounts
 
     return [accounts.router]
+
+
+def root_routes() -> list:
+    """必须挂在**根路径**的回调：`GET /callback`。
+
+    授权码流程的 `redirect_uri` 是浏览器直接跳过来的回环地址
+    （`http://127.0.0.1:<port>/callback`），路径由上游客户端约定成 `/callback`，
+    挂到 `/api/freecode/...` 下就永远收不到 code。
+    """
+    from admin.platform.freecode.core import oauth
+    from admin.platform.freecode.routers import accounts
+
+    return [{"path": oauth.CALLBACK_PATH, "endpoint": accounts.oauth_callback,
+             "methods": ["GET"], "include_in_schema": False}]

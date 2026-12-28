@@ -175,34 +175,29 @@ app.add_middleware(
 #:
 #: 为什么不直接回 404：邀请链接通常被存成书签、转发给朋友，访问 Cookie 只有
 #: 4 小时。第二天打开就是「页面不存在」，用户只会以为公开入口 / 官方授权坏了。
-#: 这一页只做一件事：说清「链接过期了，找管理员再要一条」。
-_JOIN_EXPIRED_HTML = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>访问链接已过期</title>
-<style>
-  :root{color-scheme:light dark}
-  body{margin:0;min-height:100vh;display:grid;place-items:center;
-       font:15px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
-       background:#0f1115;color:#e8eaed;padding:24px}
-  .card{max-width:520px;width:100%;border:1px solid #2a2f3a;border-radius:14px;
-        padding:28px 26px;background:#161a22}
-  h1{margin:0 0 10px;font-size:19px}
-  p{margin:0 0 10px;color:#aab2c0}
-  ol{margin:10px 0 0;padding-left:20px;color:#cbd3e1}
-  code{background:#0f1115;border:1px solid #2a2f3a;border-radius:6px;padding:1px 6px}
-</style></head>
-<body><div class="card">
-  <h1>访问链接已过期</h1>
-  <p>这条链接的访问凭据已经失效（默认有效期 4 小时），所以页面不再可用。
-     这不是入口故障，也不是「官方授权」坏了。</p>
-  <p>找管理员重新发一条访问链接即可：</p>
-  <ol>
-    <li>控制台 →「开放入口」→ 生成访问链接；</li>
-    <li>把新链接发给需要注册的人（旧链接同时作废）；</li>
-    <li>想少发几次就调大 <code>访问有效期</code>。</li>
-  </ol>
-</div></body></html>"""
+def _join_expired_html() -> str:
+    """「访问链接已过期」页 —— 统一版式（`admin/platform/callback_page.py`）。
+
+    这一页只做一件事：说清「链接过期了，找管理员再要一条」。
+    样式与各平台的授权回调页共用一份，免得同一个产品里出现三种观感。
+    """
+    from admin.platform import callback_page
+
+    steps = (
+        '<ol style="margin:14px 0 0;padding-left:20px;color:var(--muted)">'
+        '<li>控制台 →「开放入口」→ 生成访问链接；</li>'
+        '<li>把新链接发给需要注册的人（旧链接同时作废）；</li>'
+        '<li>想少发几次就调大 <code style="background:var(--bg);border:1px solid '
+        'var(--line);border-radius:6px;padding:1px 6px;text-decoration:none;'
+        'font-family:ui-monospace,SFMono-Regular,Consolas,monospace">访问有效期</code>。</li>'
+        '</ol>')
+    html, _ = callback_page.page_html(
+        ok=None, title="访问链接已过期", platform="开放入口",
+        message="这条链接的访问凭据已经失效（默认有效期 4 小时），所以页面不再可用。"
+                "这不是入口故障，也不是「官方授权」坏了。",
+        hint="找管理员重新发一条访问链接即可。",
+        body_html=steps)
+    return html
 
 
 @app.middleware("http")
@@ -249,7 +244,7 @@ async def _join_gate_middleware(request: Request, call_next):
             stale = request.cookies.get("join_access", "")
             wants_html = "text/html" in (request.headers.get("accept") or "")
             if stale and wants_html:
-                return HTMLResponse(_JOIN_EXPIRED_HTML, status_code=404,
+                return HTMLResponse(_join_expired_html(), status_code=404,
                                     headers={"Cache-Control": "no-store"})
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return await call_next(request)
@@ -1496,6 +1491,28 @@ def _startup():
         from admin.platform.marvis import check_egress
     except ImportError:  # marvis 目录被裁剪：本平台的事，不该拖累启动
         pass
+    except Exception as exc:  # noqa: BLE001 - 平台自检失败不得打死本地服务
+        # 这里以前会把**整个进程**打死：marvis 包在 import 时做 qimei 池校验，
+        # 一个被写坏的 `qimei_pool.json`（半截 JSON）就够让 uvicorn 的 lifespan
+        # 启动失败 -> SystemExit(3) -> 桌面端「本地服务启动失败（退出码 3）」，
+        # 而控制台根本进不去、改不回来。真正的错误只留在 backend.log 里。
+        #
+        # 现在按「平台不可用」处理：服务照常起，控制台能开，平台卡片显示原因。
+        # 池台账的**硬约束**（一台设备挂超上限）仍由 qimei_assign 自己拒绝，
+        # 因为那条路径不是在这里放行的 —— 它会让 marvis 整个不被装配，
+        # 也就是说不可能"带着违规的池对外服务"。
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        logger.error(
+            "marvis 平台自检失败，本地服务继续启动（该平台接口将返回 503）：%s\n"
+            "修复：%s 里若是半截 JSON，删除/改名该文件后重启即可（新建时会按 "
+            "qimei_table.json 重建）；池台账的硬约束不会因此放宽。",
+            detail, getattr(exc, "filename", None) or "qimei_pool.json")
+        try:
+            from admin.platform import loader as _platform_loader
+
+            _platform_loader.record_failure("admin.platform.marvis", exc)
+        except Exception:  # noqa: BLE001 - 登记失败不影响启动
+            logger.debug("登记平台失败状态失败", exc_info=True)
     else:
         check_egress(strict=True)
 
@@ -2071,17 +2088,22 @@ def login_logout(request: Request):
     return _logout_response(request, ctype.startswith("application/x-www-form-urlencoded"))
 
 
-_OUTLOGIN_CONFIRM_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>退出登录</title>
-<style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f5f6f8;
-display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
-.c{background:#fff;border-radius:12px;padding:28px 32px;box-shadow:0 4px 24px rgba(0,0,0,.08);
-max-width:360px;text-align:center}button{margin-top:16px;padding:8px 20px;border:0;border-radius:8px;
-background:#e5484d;color:#fff;font-size:14px;cursor:pointer}a{display:block;margin-top:12px;
-color:#666;font-size:13px}</style></head><body><div class="c"><h3>确认退出登录？</h3>
-<p style="color:#666;font-size:14px">这个退出链接来自其它页面，为防止被恶意链接踢下线，需要你确认一次。</p>
-<form method="post" action="/outlogin"><button type="submit">退出登录</button></form>
-<a href="/admin">返回控制台</a></div></body></html>"""
+def _outlogin_confirm_html() -> str:
+    """「确认退出登录」页 —— 统一版式（原来是一张白底卡片，和别处格格不入）。"""
+    from admin.platform import callback_page
+
+    action = (
+        '<form method="post" action="/outlogin" style="margin:18px 0 0">'
+        '<button type="submit" style="width:100%;padding:11px 16px;border:0;'
+        'border-radius:10px;background:#dc2626;color:#fff;font:inherit;'
+        'font-weight:600;cursor:pointer">退出登录</button></form>'
+        '<p style="margin:14px 0 0;font-size:13px">'
+        '<a href="/admin" style="color:var(--muted)">返回控制台</a></p>')
+    html, _ = callback_page.page_html(
+        ok=None, title="确认退出登录", platform="控制台",
+        message="这个退出链接来自其它页面，为防止被恶意链接踢下线，需要你确认一次。",
+        action_html=action)
+    return html
 
 
 @app.get("/outlogin", include_in_schema=False)
@@ -2096,7 +2118,7 @@ def outlogin_page(request: Request):
     """
     if _request_same_origin(request) is True or not request.cookies.get(session_store.SESSION_COOKIE):
         return _logout_response(request, True)
-    return HTMLResponse(_OUTLOGIN_CONFIRM_HTML, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_outlogin_confirm_html(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/login/session")

@@ -480,6 +480,12 @@ wb-runtime-check-*/
 !tests/test_dumate_offline.py
 !tests/test_qwenwork_offline.py
 !tests/test_wps_lingxi_catalog.py
+# FreeCode 模型 ID 命名 + 设备码授权（2026-12-28 全协议化）的回归用例
+!tests/test_freecode_model_naming.py
+!tests/test_freecode_device_flow.py
+!tests/test_freecode_client_gate.py
+!tests/test_freecode_account_profile.py
+!tests/test_callback_page_style.py
 
 # 已安装的平台插件（zip 装进来的，升级仓库时不该被覆盖/提交）
 /plugins/
@@ -493,3 +499,10 @@ qwenwork-*.md
 .tmp/
 desktop/version.json.bak-*
 scripts/mysql-watchdog.ps1
+
+# ===== 本地排障 / 抓包临时产物（不入库）=====
+_recon/
+vendor/py/
+capture-freecode-netlog.bat
+capture-freecode-proxy.cmd
+capture_freecode.py

@@ -46,8 +46,17 @@ REFRESH_FAIL_BACKOFF = 120
 
 _locks: dict[int, threading.Lock] = {}
 _locks_guard = threading.Lock()
-#: 设备码登录的临时 DPoP 私钥（device_code → jwk）
+#: 设备码会话（device_code → 状态）。单 worker 部署，进程内即可：
+#: 重启丢了重来一次授权就行；多 worker 才会需要跨进程（当前不是）。
 _PENDING: dict[str, dict] = {}
+#: 设备码最长活多久（上游给 900s，这里是硬上限）
+_PENDING_TTL = 900
+#: 结束（done/failed）之后再留多久：控制台的 GET 与公开注册页可能同时
+#: 轮询同一枚码，谁后到都得拿到同一份结果，而不是「已过期」。
+_PENDING_KEEP = 300
+_PENDING_LOCK = threading.Lock()
+#: 同一时刻只跑一个「CDP 自动确认」（每次要起一个真浏览器，并发会把机器拖死）
+_CONFIRM_BUSY = threading.Lock()
 
 
 def _lock_for(account_id: int) -> threading.Lock:
@@ -367,7 +376,10 @@ def adopt_profile(db, account, data: dict | None = None):
     if other is not None:
         merged = {**load(other), **data, "refresh_dead": 0}
         save(db, other, merged)
-        if (other.name or "") in ("", "FreeCode") and account.name:
+        # **只补空名，不改已有名字**：归并是「同一个号登录了两次」，不是
+        # 「给已有账号改名」。以前会拿新行的名字盖上去，用户就莫名看到
+        # 「FreeCode」变成「FreeCode（本机）」。
+        if not str(other.name or "").strip() and account.name:
             other.name = account.name
         db.delete(account)
         db.commit()
@@ -381,6 +393,107 @@ def adopt_profile(db, account, data: dict | None = None):
                 account.id, old, uid)
     return account
 
+#: 各条入库路径建号时用的默认名；用户没改过才允许被上游昵称覆盖
+DEFAULT_NAMES = ("", "FreeCode", "FreeCode（本机）")
+
+
+def rename_from_profile(db, account, profile: dict) -> str:
+    """用上游昵称当账号名（只覆盖默认名，用户改过的不动）。
+
+    为什么入库后必须改名：`/workspace/bootstrap` 里有 `name` / `email`，
+    而列表页只显示 `name + uid`。不给的话永远是一行「FreeCode + fc:…」，
+    几十个号根本分不清谁是谁（2026-12-28 现场）。
+    """
+    current = str(account.name or "").strip()
+    if current not in DEFAULT_NAMES:
+        return current
+    name = str((profile or {}).get("name") or "").strip()
+    if not name:
+        email = str((profile or {}).get("email") or "").strip()
+        name = email.split("@")[0] if email else ""
+    if not name or name == current:
+        return current
+    account.name = name[:120]
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001 - 改名失败不影响凭证
+        db.rollback()
+        logger.debug("FreeCode 账号改名失败 acc=%s", getattr(account, "id", ""),
+                     exc_info=True)
+        return current
+    logger.info("FreeCode 账号 %s 用上游昵称命名：%s", account.id, account.name)
+    return account.name
+
+
+def normalize_web_cookie(value: str) -> str:
+    """接受裸 token 或整条 Cookie，统一成 `name=value`。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "=" not in text:
+        return "__Secure-freecode.session_token=" + text
+    return text
+
+
+def save_web_cookie(db, account, value: str) -> dict:
+    """校验并保存**网页会话 Cookie**（网页聊天通道的凭证）。"""
+    from ..core import webchat
+
+    cookie = normalize_web_cookie(value)
+    if not cookie:
+        raise PlatformRejected(400, "Cookie 不能为空", code="freecode_web_cookie_empty")
+    info = webchat.check_cookie(cookie)
+    if not info:
+        raise PlatformRejected(400, "会话 Cookie 无效或已过期（请在 freecode.sh 重新登录后复制）",
+                               code="freecode_web_cookie_invalid")
+    data = load(account)
+    data["web_cookie"] = cookie
+    data["web_cookie_at"] = time.time()
+    if info.get("user"):
+        data["web_user"] = info["user"]
+    save(db, account, data)
+    logger.info("FreeCode 账号 %s 已保存网页会话 Cookie", account.id)
+    return {"ok": True, "account_id": account.id,
+            "expires_at": info.get("expires_at", ""),
+            "user": info.get("user") or {}}
+
+
+def web_session_of(account) -> dict:
+    data = load(account)
+    cookie = str(data.get("web_cookie") or "")
+    return {"has_cookie": bool(cookie), "saved_at": float(data.get("web_cookie_at") or 0),
+            "user": data.get("web_user") or {}}
+
+
+def sync_profile(db, account, cred: dict | None = None) -> dict:
+    """拉一次 `/workspace/bootstrap` 并落进账号：昵称 / 邮箱 / 套餐 / 套餐到期。
+
+    入库（授权码、设备码、本机导入）后立刻调一次，**别等下一次续签** ——
+    否则新号在列表里只有一个占位名，用户以为没导入成功。
+    失败只是展示信息缺失，不影响凭证与推理。
+    """
+    data = dict(cred or load(account))
+    token = str(data.get("access_token") or "")
+    if not token:
+        return {}
+    try:
+        profile = client.account_bootstrap(
+            token, data.get("dpop_jwk") or {},
+            installation_id=str(data.get("installation_id") or ""),
+            identity=str(data.get("identity") or ""))
+    except Exception as exc:  # noqa: BLE001 - 昵称/套餐是展示信息，拉不到不影响入库
+        logger.debug("FreeCode profile 拉取失败 acc=%s：%s",
+                     getattr(account, "id", ""), exc)
+        return {}
+    if not isinstance(profile, dict) or not profile:
+        return {}
+    data["profile"] = profile
+    data["profile_at"] = time.time()
+    save(db, account, data)
+    rename_from_profile(db, account, profile)
+    return profile
+
+
 def import_local(db) -> dict:
     """把本机 freecode 的登录态导入成账号（已存在则刷新凭证）。"""
     local = read_local_session()
@@ -393,7 +506,11 @@ def import_local(db) -> dict:
                                        Account.uid == uid).first()
     created = account is None
     if created:
-        account = Account(platform=endpoints.PLATFORM, name="FreeCode（本机）",
+        # 名字统一叫 FreeCode：以前叫「FreeCode（本机）」，而 `adopt_profile`
+        # 归并同一个号时会把这个名字**盖到已有账号上** —— 用户看到的是
+        # 「我的 FreeCode 怎么变成『本机』了」。来源信息在 `installation_id`
+        # 与「导入本机」那条入口上，不该写进账号名。
+        account = Account(platform=endpoints.PLATFORM, name="FreeCode",
                           uid=uid, status="active",
                           auth_json=json.dumps(credential, ensure_ascii=False))
         db.add(account)
@@ -405,8 +522,11 @@ def import_local(db) -> dict:
     if not result.get("ok"):
         logger.warning("FreeCode 导入后首次续签失败 acc=%s：%s",
                        account.id, result.get("error"))
+        # 续签失败也尽量把昵称/套餐补上（用刚导入的 access_token，如果有）
+        sync_profile(db, account, credential)
     else:
         account = adopt_profile(db, account)
+        sync_profile(db, account)
     return {"account_id": account.id, "created": created, "ok": bool(result.get("ok")),
             "error": result.get("error", "")}
 
@@ -426,14 +546,32 @@ def _with_referral(url: str, code: str) -> str:
                        urlencode(query), parts.fragment))
 
 
-def start_device_login(invite=None) -> dict:
-    """申请设备码。返回 user_code / verification_uri，用户去浏览器授权。
+def start_device_login(invite=None, *, db=None, prefer_local: bool = False,
+                       auto_approve: bool = True) -> dict:
+    """发起**浏览器**设备授权（`prefer_local=False` 时的唯一路径）。
+
+    默认就是浏览器授权 —— 控制台那颗「授权登录」按钮点下去，是要去浏览器登录，
+    不是要把本机客户端里那个号导进来（那是「导入本机」，走 `local_login`）。
+    只在调用方显式要 `prefer_local=True`（`mode=auto`，脚本/批量场景）时，
+    才先看本机有没有登录态。
+
+    浏览器这条路本身还分两级：
+      · 浏览器里已经有 freecode.sh 会话 → 服务端**直接替用户点确认**
+        （`approve`，纯协议），用户什么都不用做；
+      · 没有会话 → 给出 `verification_uri_complete`（码已在链接里，不用手抄）
+        + `ref`，服务端顺手把浏览器打开，用户在页面上点一下
+        「Connect this computer」，剩下全部由后台轮询完成。
 
     `invite` 可以是平台设置 dict 或邀请码/链接字符串；能解析出 12 位码时，
     授权页会带上 `?ref=…`，新号在浏览器里注册时由上游 referral intake
     记录邀请关系。解析不到就按普通的授权页走。
     """
     from . import invite as invite_service
+
+    if prefer_local and db is not None:
+        local = _try_local_import(db)
+        if local is not None:
+            return local
 
     ref = invite_service.referral_code(invite)
     installation_id = installation_id_of()
@@ -444,50 +582,233 @@ def start_device_login(invite=None) -> dict:
     device_code_value = str(payload.get("device_code") or "")
     if not device_code_value:
         raise PlatformRejected(502, "上游没有返回 device_code", code="freecode_device_code")
-    _PENDING[device_code_value] = {
-        "jwk": jwk, "created": time.time(),
-        "installation_id": installation_id, "identity": identity,
-    }
-    # 只留最近 20 条，防止长期开着页面把内存撑大
-    if len(_PENDING) > 20:
-        for key in sorted(_PENDING, key=lambda k: _PENDING[k]["created"])[:-20]:
-            _PENDING.pop(key, None)
     try:
-        interval = int(payload.get("interval") or 5)
+        interval = max(2, int(payload.get("interval") or 5))
     except (TypeError, ValueError):
         interval = 5
+    try:
+        expires_in = int(payload.get("expires_in") or 600)
+    except (TypeError, ValueError):
+        expires_in = 600
+    user_code = str(payload.get("user_code") or "")
+    verification_uri = _with_referral(
+        str(payload.get("verification_uri") or payload.get("verification_url") or ""), ref)
+    complete = _with_referral(
+        str(payload.get("verification_uri_complete") or ""), ref) or _with_code(
+        verification_uri, user_code)
+    now = time.time()
+    _store_pending(device_code_value, {
+        "jwk": jwk, "created": now, "deadline": now + min(expires_in, _PENDING_TTL),
+        "installation_id": installation_id, "identity": identity,
+        "user_code": user_code, "interval": interval, "expires_in": expires_in,
+        "verification_uri": verification_uri, "verification_uri_complete": complete,
+        "status": "pending", "token": None, "result": None, "error": "", "code": "",
+        "approved": False, "approved_via": "", "watcher": False,
+        # 协议确认成功后用它把后台线程立刻叫醒，不用干等一个 interval
+        "wake": threading.Event(),
+    })
+    # 后台按上游要求的 interval 轮询：前端怎么问都是读状态，不会打太密
+    # （打太密上游会回 slow_down，等于自己给自己减速）。
+    _ensure_watcher(device_code_value)
+    # 网页端已登录就**直接协议确认**，把「点一下」也省掉。
+    # ⚠ 公开注册页（visitor 自己的浏览器）必须传 auto_approve=False：
+    # 那里用的是**服务端这台机器**的浏览器会话，替访客点确认等于把
+    # 运维自己的订阅号绑进访客的账号里。
+    approved = (approve_device_login(device_code_value) if auto_approve
+                else {"approved": False, "reason": "公开入口不自动确认"})
     return {
+        "via": "device",
+        "status": "pending",
         "device_code": device_code_value,
-        "user_code": str(payload.get("user_code") or ""),
-        "verification_uri": _with_referral(
-            str(payload.get("verification_uri")
-                or payload.get("verification_url") or ""), ref),
-        "expires_in": int(payload.get("expires_in") or 600),
-        "interval": max(2, interval),
+        "user_code": user_code,
+        "verification_uri": verification_uri,
+        "verification_uri_complete": complete,
+        "auth_url": complete or verification_uri,
+        "expires_in": expires_in,
+        "interval": interval,
+        "approved": bool(approved.get("approved")),
+        "approve_reason": str(approved.get("reason") or ""),
     }
+
+
+def _with_code(url: str, user_code: str) -> str:
+    """没有 `verification_uri_complete` 时自己拼一个（码预填，免手抄）。"""
+    if not url or not user_code:
+        return url
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if k != "user_code"]
+    query.insert(0, ("user_code", user_code))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(query), parts.fragment))
+
+
+def _try_local_import(db) -> dict | None:
+    """本机有登录态就直接导入；没有返回 None（调用方回落设备码）。"""
+    if read_local_session() is None:
+        return None
+    return local_login(db)
+
+
+def local_login(db) -> dict:
+    """把本机登录态导入成账号，并返回一条**已完成**的授权会话。
+
+    返回里的 `device_code` 是本地造的一条「已完成」记录：控制台抽屉拿到
+    `status: done` 之后仍会按原流程轮询一次状态，这条记录让那次轮询拿到
+    「入池成功」而不是「缺少 device_code」—— 前端一行不用改。
+    """
+    try:
+        result = import_local(db)
+    except PlatformRejected as exc:
+        if str(getattr(exc, "code", "")) == "freecode_not_logged_in":
+            raise PlatformRejected(
+                404, "本机没有找到 freecode 登录态（先在客户端登录）",
+                code="freecode_not_logged_in") from None
+        raise
+    code = "local-" + hashlib.sha256(
+        ("%s:%s" % (result.get("account_id"), time.time())).encode()).hexdigest()[:16]
+    account_id = result.get("account_id")
+    created = bool(result.get("created"))
+    _store_pending(code, {
+        "jwk": {}, "created": time.time(), "deadline": time.time(),
+        "installation_id": "", "identity": "", "user_code": "", "interval": 1,
+        "expires_in": 0, "verification_uri": "", "verification_uri_complete": "",
+        "status": "done", "finished_at": time.time(), "token": None,
+        "result": {"account_id": account_id, "created": created},
+        "error": "", "code": "", "approved": True, "approved_via": "local",
+        "watcher": True,
+    })
+    return {
+        "via": "local",
+        "status": "done",
+        "ok": bool(result.get("ok")),
+        "device_code": code,
+        "account_id": account_id,
+        "created": created,
+        "user_code": "",
+        "verification_uri": "",
+        "verification_uri_complete": "",
+        "auth_url": "",
+        "expires_in": 0,
+        "interval": 1,
+        "approved": True,
+        "approve_reason": "本机客户端已登录，直接导入了它的凭证",
+        "message": "已直接导入本机登录态（没有打开浏览器）",
+    }
+
+
+def _store_pending(device_code_value: str, entry: dict) -> None:
+    with _PENDING_LOCK:
+        _PENDING[device_code_value] = entry
+        _prune_pending_locked()
+
+
+def _prune_pending_locked() -> None:
+    """只留最近 20 条 + 丢掉结束超过 `_PENDING_KEEP` 的（调用方持锁）。"""
+    now = time.time()
+    for key in [k for k, v in _PENDING.items()
+                if v.get("status") != "pending"
+                and now - float(v.get("finished_at") or v.get("created") or 0) > _PENDING_KEEP]:
+        _PENDING.pop(key, None)
+    if len(_PENDING) > 20:
+        for key in sorted(_PENDING, key=lambda k: _PENDING[k].get("created") or 0)[:-20]:
+            _PENDING.pop(key, None)
+
+
+def _update_pending(device_code_value: str, **changes) -> dict | None:
+    with _PENDING_LOCK:
+        entry = _PENDING.get(device_code_value)
+        if entry is None:
+            return None
+        entry.update(changes)
+        return entry
+
+
+def _ensure_watcher(device_code_value: str) -> None:
+    """每个设备码起一个后台轮询线程（幂等）。"""
+    with _PENDING_LOCK:
+        entry = _PENDING.get(device_code_value)
+        if entry is None or entry.get("watcher") or entry.get("status") != "pending":
+            return
+        entry["watcher"] = True
+    threading.Thread(target=_watch_device, args=(device_code_value,),
+                     name="fc-device-%s" % str(device_code_value)[:6],
+                     daemon=True).start()
+
+
+def _watch_device(device_code_value: str) -> None:
+    """按上游 `interval` 轮询令牌，直到 done / failed / 过期。"""
+    while True:
+        entry = _PENDING.get(device_code_value)
+        if entry is None or entry.get("status") != "pending":
+            return
+        if time.time() >= float(entry.get("deadline") or 0):
+            _finish(device_code_value, "failed", error="设备码已超过 15 分钟，请重新发起授权",
+                    code="freecode_pending_expired")
+            return
+        _sleep_until_next(entry)
+        if _PENDING.get(device_code_value, {}).get("status") != "pending":
+            return
+        try:
+            payload = client.poll_device_token(
+                device_code_value, installation_id=str(entry.get("installation_id") or ""),
+                identity=str(entry.get("identity") or ""), dpop_jwk=entry.get("jwk"))
+        except client.UpstreamError as exc:
+            if exc.kind == "pending":
+                continue
+            _finish(device_code_value, "failed",
+                    error=exc.message or "设备码授权失败",
+                    code=exc.code or "freecode_device_poll")
+            return
+        except Exception as exc:  # noqa: BLE001 - 网络抖动下一拍还能成功
+            logger.debug("FreeCode 设备码轮询异常（继续等）", exc_info=True)
+            continue
+        _finish(device_code_value, "done", token=payload)
+        return
+
+
+def _sleep_until_next(entry: dict) -> None:
+    """等下一拍；`approve` 成功后会被立刻叫醒（不等满一个 interval）。"""
+    interval = max(2, int(entry.get("interval") or 5))
+    wake = entry.get("wake")
+    if isinstance(wake, threading.Event):
+        wake.wait(interval)
+        wake.clear()
+        return
+    time.sleep(interval)
+
+
+def _finish(device_code_value: str, status: str, **changes) -> None:
+    _update_pending(device_code_value, status=status, finished_at=time.time(), **changes)
 
 
 def poll_device_login(db, device_code_value: str) -> dict:
-    """轮询一次。pending 返回 `{ok: False, pending: True}`。"""
-    pending = _PENDING.get(str(device_code_value or ""))
-    if not pending:
+    """读一次状态（**不直接打上游**，由后台线程负责）。
+
+    pending → `{ok: False, pending: True}`；拿到票 → 当场建号并返回结果。
+    重复调用是幂等的：同一个设备码只建一次号，之后返回同一份结果 ——
+    控制台 GET 与公开注册页可能同时轮询同一枚码。
+    """
+    code = str(device_code_value or "")
+    entry = _PENDING.get(code)
+    if not entry:
         raise PlatformRejected(400, "设备码已过期，请重新发起授权", code="freecode_no_pending")
-    if time.time() - float(pending.get("created") or 0) > 900:
-        _PENDING.pop(str(device_code_value), None)
-        raise PlatformRejected(400, "设备码已超过 15 分钟，请重新发起授权",
-                               code="freecode_pending_expired")
-    try:
-        payload = client.poll_device_token(
-            str(device_code_value), installation_id=pending["installation_id"],
-            identity=pending["identity"], dpop_jwk=pending.get("jwk"))
-    except client.UpstreamError as exc:
-        if exc.kind == "pending":
-            return {"ok": False, "pending": True, "reason": exc.code or "authorization_pending"}
-        raise PlatformRejected(exc.status or 502, exc.message, kind="auth",
-                               code=exc.code or "freecode_device_poll") from None
-    _PENDING.pop(str(device_code_value), None)
-    credential = credential_from_local(str(payload.get("refresh_token") or ""),
-                                       pending["jwk"])
+    if entry.get("status") == "failed":
+        raise PlatformRejected(400, entry.get("error") or "设备码授权失败",
+                               code=entry.get("code") or "freecode_device_failed")
+    if entry.get("status") != "done":
+        _ensure_watcher(code)
+        return {"ok": False, "pending": True, "reason": "authorization_pending"}
+    result = entry.get("result")
+    if not result:
+        result = _create_from_token(db, code, entry)
+        _update_pending(code, result=result)
+    return {"ok": True, "pending": False, **result}
+
+
+def _credential_of(payload: dict, jwk: dict) -> dict:
+    """令牌响应 → 落库用的凭证（设备码与授权码两条路共用）。"""
+    credential = credential_from_local(str(payload.get("refresh_token") or ""), jwk or {})
     credential["access_token"] = str(payload.get("access_token") or "")
     try:
         ttl = int(payload.get("expires_in") or 3600)
@@ -496,6 +817,11 @@ def poll_device_login(db, device_code_value: str) -> dict:
     credential["expires_at"] = time.time() + ttl
     if payload.get("scope"):
         credential["scope"] = str(payload.get("scope"))
+    return credential
+
+
+def _store_account(db, credential: dict) -> tuple[Account, bool]:
+    """按 refresh_token 派生的 uid 建号/更新，返回 `(account, created)`。"""
     uid = "fc:" + hashlib.sha256(credential["refresh_token"].encode()).hexdigest()[:20]
     account = db.query(Account).filter(Account.platform == endpoints.PLATFORM,
                                        Account.uid == uid).first()
@@ -511,7 +837,341 @@ def poll_device_login(db, device_code_value: str) -> dict:
         save(db, account, {**load(account), **credential, "refresh_dead": 0})
     _sync_app_session(credential)
     account = adopt_profile(db, account, credential)
-    return {"ok": True, "pending": False, "account_id": account.id, "created": created}
+    # 入库当刻就把昵称/套餐/到期拉回来：否则列表里只有一行「FreeCode + fc:…」
+    sync_profile(db, account, credential)
+    return account, created
+
+
+def _create_from_token(db, device_code_value: str, entry: dict) -> dict:
+    """把轮询到的令牌落成账号（同一设备码只落一次）。"""
+    with _PENDING_LOCK:
+        current = _PENDING.get(device_code_value) or {}
+        if current.get("result"):
+            return dict(current["result"])
+        payload = entry.get("token") or {}
+        credential = _credential_of(payload, entry.get("jwk") or {})
+        account, created = _store_account(db, credential)
+        result = {"account_id": account.id, "created": created}
+        stored = _PENDING.get(device_code_value)
+        if stored is not None:
+            stored["result"] = result
+        return result
+
+
+def approve_device_login(device_code_value: str) -> dict:
+    """**纯协议确认**：拿本机浏览器里现有的 freecode.sh 会话，替用户点确认。
+
+    上游那一步（`POST /api/auth/device/approve`）只认浏览器会话 Cookie ——
+    DPoP 访问令牌一律 403（2026-12-28 实测）。所以这里去读本机 Chromium
+    配置里的会话 Cookie；读不到（浏览器常驻独占、从未登录过）就如实返回
+    `approved: False` + 原因，由调用方回落到「打开网页点一下」。
+    """
+    code = str(device_code_value or "")
+    entry = _PENDING.get(code)
+    if not entry:
+        return {"approved": False, "reason": "授权会话已失效，请重新发起"}
+    if entry.get("status") == "done":
+        return {"approved": True, "reason": "授权已完成"}
+    from ..core import browser
+
+    found = browser.session_cookie()
+    if not found.get("cookie"):
+        return {"approved": False,
+                "reason": str(found.get("reason") or "没有可用的浏览器会话")}
+    user_code = str(entry.get("user_code") or "")
+    try:
+        client.device_code_status(user_code, cookie=found["cookie"])
+        client.approve_device(user_code, cookie=found["cookie"])
+    except client.UpstreamError as exc:
+        logger.info("FreeCode 协议确认失败（回落网页）：%s", exc)
+        return {"approved": False, "source": found.get("source", ""),
+                "reason": exc.message or "协议确认失败"}
+    _update_pending(code, approved=True, approved_via=found.get("source", ""))
+    # 叫醒后台线程：确认已经发生，没必要再等一个 interval 才拿票
+    wake = (entry or {}).get("wake")
+    if isinstance(wake, threading.Event):
+        wake.set()
+    logger.info("FreeCode 设备码已用协议确认（来源=%s）", found.get("source"))
+    return {"approved": True, "source": found.get("source", ""),
+            "reason": "已用本机浏览器会话协议确认"}
+
+
+# ---------------------------------------------------------------------------
+# 授权码 + PKCE（回环回调）—— 控制台「授权登录」现在走这条
+# ---------------------------------------------------------------------------
+#: `state` → 授权会话。与设备码那套分开存：两边的生命周期语义不一样
+#: （这里 code 是一次性的，换票成功即完成）。
+_CODE_PENDING: dict[str, dict] = {}
+_CODE_TTL = 600
+_CODE_KEEP = 300
+_CODE_LOCK = threading.Lock()
+
+
+def _prune_code_locked() -> None:
+    now = time.time()
+    for key in [k for k, v in _CODE_PENDING.items()
+                if now - float(v.get("created") or 0) > _CODE_TTL + _CODE_KEEP]:
+        _CODE_PENDING.pop(key, None)
+
+
+def start_code_login(redirect_uri: str) -> dict:
+    """发起授权码流程：返回 authorize 链接（PKCE + 回环回调）。
+
+    `redirect_uri` 必须是**这台机器**能收到请求的地址（`http://127.0.0.1:<port>/callback`）——
+    浏览器登录完会 302 到它，code 就从那里回到我们手里，全程不需要任何人点确认。
+    """
+    from ..core import oauth
+
+    target = str(redirect_uri or "").strip()
+    if not target:
+        raise PlatformRejected(400, "缺少 redirect_uri（回调地址）",
+                               code="freecode_no_redirect")
+    state = secrets.token_urlsafe(32)
+    url, verifier = oauth.authorize_url(target, state=state)
+    with _CODE_LOCK:
+        _CODE_PENDING[state] = {
+            "state": state, "verifier": verifier, "redirect_uri": target,
+            "created": time.time(), "status": "pending", "account_id": None,
+            "error": "", "code": "",
+        }
+        _prune_code_locked()
+    return {
+        "flow": "code",
+        "status": "pending",
+        "state": state,
+        "redirect_uri": target,
+        "auth_url": url,
+        "expires_in": oauth.LINK_TTL,
+        "interval": 2,
+        "message": "已在浏览器打开授权页；登录并同意后由回调自动完成",
+    }
+
+
+def code_login_status(state_value: str, db=None) -> dict:
+    """控制台轮询用：pending / done / failed。"""
+    entry = _CODE_PENDING.get(str(state_value or ""))
+    if not entry:
+        return {"status": "failed", "state": str(state_value or ""),
+                "message": "授权会话已失效，请重新发起",
+                "code": "freecode_no_code_state"}
+    view = {"status": entry.get("status") or "pending",
+            "state": entry["state"], "redirect_uri": entry["redirect_uri"]}
+    if view["status"] == "done":
+        view.update({"account_id": entry.get("account_id"),
+                     "created": bool(entry.get("created")),
+                     "message": "授权完成，账号已入池"})
+        if db is not None:
+            view["account"] = {"name": _account_name(db, entry.get("account_id"))}
+    elif view["status"] == "failed":
+        view["message"] = entry.get("error") or "授权失败"
+    else:
+        view["message"] = "等待浏览器回调（登录并同意后自动完成）"
+    return view
+
+
+def finish_code_login(db, *, state: str, code: str, iss: str = "") -> dict:
+    """回环回调里调用：换票并建号。**幂等**（同一 state 只换一次票）。"""
+    from ..core import oauth
+
+    entry = _CODE_PENDING.get(str(state or ""))
+    if not entry:
+        return {"ok": False, "reason": "授权会话已失效（state 对不上），请重新发起授权"}
+    if entry.get("status") == "done":
+        return {"ok": True, "account_id": entry.get("account_id"), "created": False,
+                "repeat": True}
+    if not oauth.verify_issuer(iss):
+        entry.update(status="failed", error="iss 不是受信任的授权服务")
+        return {"ok": False, "reason": "iss 不是受信任的授权服务"}
+    if not str(code or "").strip():
+        entry.update(status="failed", error="回调里没有 code（授权被拒绝或已过期）")
+        return {"ok": False, "reason": "回调里没有 code（授权被拒绝或已过期）"}
+    installation_id = installation_id_of()
+    identity = _new_identity(installation_id)
+    jwk = protocol.new_private_jwk()
+    try:
+        payload = client.exchange_authorization_code(
+            code, redirect_uri=str(entry.get("redirect_uri") or ""),
+            code_verifier=str(entry.get("verifier") or ""),
+            installation_id=installation_id, identity=identity, dpop_jwk=jwk)
+    except client.UpstreamError as exc:
+        entry.update(status="failed", error=exc.message or "换票失败")
+        logger.warning("FreeCode 授权码换票失败：%s", exc)
+        return {"ok": False, "reason": exc.message or "换票失败"}
+    credential = _credential_of(payload, jwk)
+    account, created = _store_account(db, credential)
+    entry.update(status="done", account_id=account.id, code=str(code),
+                 created=created, finished_at=time.time())
+    logger.info("FreeCode 授权码登录成功 acc=%s created=%s", account.id, created)
+    return {"ok": True, "account_id": account.id, "created": created,
+            "account": account}
+
+
+# ---------------------------------------------------------------------------
+# CDP 自动确认（用户浏览器读不到时，用我们自己养的会话）
+# ---------------------------------------------------------------------------
+def _http_approve(entry: dict, cookie: str) -> bool:
+    """拿一枚浏览器会话 Cookie 去把设备码确认掉（幂等）。"""
+    user_code = str(entry.get("user_code") or "")
+    if not user_code or not cookie:
+        return False
+    try:
+        status = client.device_code_status(user_code, cookie=cookie)
+    except client.UpstreamError:
+        status = {}
+    if str((status or {}).get("status") or "").lower() in (
+            "approved", "consumed", "complete", "completed"):
+        return True
+    try:
+        client.approve_device(user_code, cookie=cookie)
+        return True
+    except client.UpstreamError as exc:
+        logger.info("FreeCode Cookie 确认失败：%s", exc)
+        return False
+
+
+def begin_auto_confirm(device_code_value: str, url: str = "") -> bool:
+    """开始一次 CDP 自动确认（后台线程，不阻塞 HTTP 请求）。
+
+    返回 False 表示**这次没接**：已经有别的确认在跑、本机没有 Chromium、
+    或者没有可用的授权链接 —— 调用方据此回落到「打开用户自己的浏览器」。
+    """
+    code = str(device_code_value or "")
+    entry = _PENDING.get(code)
+    if not entry or entry.get("status") != "pending":
+        return False
+    target = str(url or entry.get("verification_uri_complete")
+                 or entry.get("verification_uri") or "")
+    if not target:
+        return False
+    try:
+        from ..core import confirm as confirm_mod
+
+        if not confirm_mod.find_browser():
+            return False
+    except Exception:  # noqa: BLE001 - 探测失败就当没有
+        logger.debug("FreeCode 探测浏览器失败", exc_info=True)
+        return False
+    if not _CONFIRM_BUSY.acquire(blocking=False):
+        logger.info("FreeCode 已有一次自动确认在跑，本次改为打开网页")
+        return False
+    _update_pending(code, confirm="starting")
+    threading.Thread(target=_auto_confirm, args=(code, target),
+                     name="fc-confirm-%s" % code[:6], daemon=True).start()
+    return True
+
+
+def _auto_confirm(device_code_value: str, url: str) -> None:
+    """后台：起浏览器 → 必要时等登录 → 点确认 → 用读到的 Cookie 走 HTTP 确认。"""
+    code = str(device_code_value or "")
+    try:
+        from ..core import confirm as confirm_mod
+
+        result = confirm_mod.confirm(
+            url, on_phase=lambda phase: _update_pending(code, confirm=phase))
+    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成可读状态
+        logger.warning("FreeCode 自动确认线程失败：%s", exc, exc_info=True)
+        result = {"ok": False, "reason": str(exc) or exc.__class__.__name__}
+    finally:
+        _CONFIRM_BUSY.release()
+    entry = _PENDING.get(code) or {}
+    if result.get("ok"):
+        cookie = str(result.get("cookie") or "")
+        if cookie:
+            _http_approve(entry, cookie)
+        _update_pending(code, confirm="done", approved=True,
+                        approved_via="browser-session")
+        wake = entry.get("wake")
+        if isinstance(wake, threading.Event):
+            wake.set()
+        logger.info("FreeCode 自动确认完成（login=%s）", bool(result.get("login")))
+        return
+    reason = str(result.get("reason") or "自动确认失败")
+    _update_pending(code, confirm="failed", confirm_error=reason)
+    logger.info("FreeCode 自动确认未完成：%s", reason)
+
+
+def browser_session() -> dict:
+    """我们自己的浏览器会话状态（`bound` = profile 里有可用会话）。"""
+    from ..core import confirm as confirm_mod
+
+    found = confirm_mod.profile_session()
+    return {"bound": bool(found.get("cookie")),
+            "profile": str(confirm_mod.profile_dir()),
+            "reason": str(found.get("reason") or "")}
+
+
+def clear_browser_session() -> dict:
+    """解绑（删掉持久 profile；下次授权会要求重新登录一次）。"""
+    from ..core import confirm as confirm_mod
+
+    return {"cleared": confirm_mod.clear_profile()}
+
+
+#: 自动确认各阶段的展示文案（下发给控制台当 `message`）
+_CONFIRM_HINT = {
+    "starting": "正在用浏览器会话自动确认…",
+    "opened": "已打开确认页，正在自动点击…",
+    "rendering": "确认页加载中…",
+    "waiting": "等待确认页…",
+    "login": "首次需要这边弹出的窗口里登录一次（只需一次，之后全程自动）",
+    "relogin": "浏览器会话已过期，需要在这个窗口重新登录一次",
+    "clicked": "已自动点确认，等上游发票…",
+    "done": "已自动确认",
+    "failed": "自动确认没成功，请在浏览器里点一下「connect and continue」",
+}
+
+
+def login_status(device_code_value: str, db=None) -> dict:
+    """控制台/公开页轮询用的完整视图（带链接、授权码、状态）。"""
+    code = str(device_code_value or "")
+    entry = _PENDING.get(code)
+    if not entry:
+        return {"status": "failed", "message": "授权会话已失效，请重新发起",
+                "code": "freecode_no_pending"}
+    view = {
+        "status": "pending",
+        "user_code": str(entry.get("user_code") or ""),
+        "verification_uri": str(entry.get("verification_uri") or ""),
+        "verification_uri_complete": str(entry.get("verification_uri_complete") or ""),
+        "auth_url": str(entry.get("verification_uri_complete")
+                        or entry.get("verification_uri") or ""),
+        "interval": int(entry.get("interval") or 5),
+        "expires_in": int(entry.get("expires_in") or 0),
+        "approved": bool(entry.get("approved")),
+        "approved_via": str(entry.get("approved_via") or ""),
+        "confirm": str(entry.get("confirm") or ""),
+        "approve_reason": str(entry.get("confirm_error") or ""),
+    }
+    # 自动确认的进度直接当 `message` 下发：抽屉那行「状态 · 消息」原样显示，
+    # 用户能看到「正在自动点」「首次要登录一次」这些实时信息（前端不用改）。
+    hint = _CONFIRM_HINT.get(str(entry.get("confirm") or ""))
+    if hint and not entry.get("approved"):
+        view["message"] = hint
+    if entry.get("status") == "failed":
+        view.update({"status": "failed", "message": entry.get("error") or "授权失败",
+                     "code": entry.get("code") or ""})
+        return view
+    if entry.get("status") != "done":
+        return view
+    view["status"] = "done"
+    if db is not None:
+        try:
+            result = poll_device_login(db, code)
+        except PlatformRejected as exc:
+            view.update({"status": "failed", "message": str(getattr(exc, "message", exc))})
+            return view
+        view.update({"account_id": result.get("account_id"),
+                     "created": bool(result.get("created")),
+                     "account": {"name": _account_name(db, result.get("account_id"))}})
+    return view
+
+
+def _account_name(db, account_id) -> str:
+    try:
+        account = db.query(Account).filter(Account.id == int(account_id or 0)).first()
+        return str(getattr(account, "name", "") or "")
+    except Exception:  # noqa: BLE001 - 名字只用于展示
+        return ""
 
 
 def pending_of(device_code_value: str) -> dict:
@@ -520,13 +1180,22 @@ def pending_of(device_code_value: str) -> dict:
     if not pending:
         return {"ok": False, "pending": False, "expired": True}
     age = max(0.0, time.time() - float(pending.get("created") or 0))
-    return {"ok": True, "pending": True, "age": int(age),
-            "installation_id": pending.get("installation_id", "")}
+    return {"ok": True, "pending": pending.get("status") == "pending", "age": int(age),
+            "installation_id": pending.get("installation_id", ""),
+            "status": pending.get("status") or "pending"}
 
 
 def cancel_device_login(device_code_value: str) -> bool:
     """丢掉一个待授权设备码（上游没有撤销接口，只能本地丢弃）。"""
-    return _PENDING.pop(str(device_code_value or ""), None) is not None
+    code = str(device_code_value or "")
+    entry = _PENDING.get(code)
+    if entry is None:
+        return False
+    entry["status"] = "failed"
+    entry["error"] = "已取消授权"
+    entry["code"] = "freecode_cancelled"
+    entry["finished_at"] = time.time()
+    return True
 
 
 def make_pkce_pair() -> tuple[str, str]:

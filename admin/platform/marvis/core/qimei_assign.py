@@ -65,10 +65,12 @@ import random
 import re
 import secrets
 import signal
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 try:  # 旧双文件模式的 Linux 锁；快照模式由独立后端提供跨平台锁。
@@ -76,7 +78,22 @@ try:  # 旧双文件模式的 Linux 锁；快照模式由独立后端提供跨�
 except Exception:  # noqa: BLE001
     fcntl = None  # type: ignore
 
+try:  # Windows 没有 fcntl：旧双文件模式用 msvcrt 的字节区间锁兜住。
+    import msvcrt  # type: ignore
+except Exception:  # noqa: BLE001 - 非 Windows
+    msvcrt = None  # type: ignore
+
 logger = logging.getLogger("admin.platform.marvis.qimei_assign")
+
+#: 本次进程里发生过的状态文件自愈事件（路径字符串）。
+#:
+#: 只用来回答一个问题：这次 load_state 有没有动过坏文件？有的话，启动校验
+#: 结束时要把归一化后的状态**立刻写回**，否则每个请求都要再走一次恢复逻辑，
+#: 而且下一个进程起来时看到的还是一份坏文件。
+_RECOVERED: list[str] = []
+
+#: 进程内写入串行化（可重入）：桌面端同一进程的多个线程会同时改池台账。
+_SAVE_LOCK = threading.RLock()
 
 #: 硬约束：一台设备最多挂几个账号。改这个数字之前先看模块 docstring。
 MAX_OWNERS_PER_QIMEI = 2
@@ -150,7 +167,7 @@ class State:
     """table + pool 的内存快照。dirty 表示加载时做过归一化。"""
 
     __slots__ = ("table", "pool", "dirty", "table_path", "pool_path",
-                 "snapshot_path", "revision", "metadata")
+                 "snapshot_path", "revision", "metadata", "recovered")
 
     def __init__(self, table: dict, pool: dict, dirty: bool,
                  table_path: Path, pool_path: Path, *, snapshot_path=None,
@@ -163,6 +180,8 @@ class State:
         self.snapshot_path = snapshot_path
         self.revision = revision
         self.metadata = metadata or {}
+        #: 本次加载是否从坏文件里救回来过（validate_or_raise 据此立即写回）。
+        self.recovered = False
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +296,82 @@ def _snapshot_support():
     return module
 
 
-def _read_json(path: Path) -> dict:
+def _backup_path(path: Path) -> Path:
+    """上一份好状态的落点：`qimei_pool.json.bak` / `qimei_table.json.bak`。"""
+    return path.with_name(path.name + ".bak")
+
+
+def _json_dict_of(text: str):
+    """把文本解析成 dict；任何不合法的形态都返回 None（不抛）。"""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _quarantine(path: Path, reason: str) -> Path | None:
+    """把坏文件改名留证（**永不删除**），返回新路径。"""
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    target = path.with_name("%s.corrupt-%s" % (path.name, stamp))
+    try:
+        os.replace(path, target)
+    except OSError:
+        logger.exception("隔离坏文件失败：%s", path)
+        return None
+    logger.error("状态文件 %s 内容不合法（%s）：原件已另存为 %s",
+                 path, reason, target.name)
+    return target
+
+
+def _recover_json(path: Path, reason: str, *, kind: str):
+    """坏文件的恢复顺序：`.bak` 备份 → 空（仅 pool 允许）→ 抛错（table）。
+
+    为什么不一律抛错：`qimei_pool.json` 只是**容量台账**，`qimei_table.json`
+    才是 uid→qimei 的真值。池坏掉时把它当空池读，`_normalise_state` 会照表把
+    每个 uid 重新建进池里 —— 恢复出来的绑定与表一致，不会给同一台设备多挂号。
+    反过来，表坏掉且没有备份时**必须停**：此时任何"重建"都等于凭空改设备身份。
+    """
+    backup = _backup_path(path)
+    if backup.is_file():
+        try:
+            data = _json_dict_of(backup.read_text(encoding="utf-8"))
+        except OSError:
+            data = None
+        if data is not None:
+            _quarantine(path, reason)
+            _RECOVERED.append(str(path))
+            # 必须把内容**放回原文件名**：调用方随后会重新 load_state() 再写回，
+            # 那时坏文件已经被隔离走了，池会变成"不存在"->按表重建，
+            # 备份里那些「有 owner 但表里没映射」的名额就白丢了。
+            try:
+                shutil.copyfile(backup, path)
+            except OSError:
+                logger.warning("备份回填失败：%s -> %s", backup.name, path.name)
+            logger.warning("状态文件 %s 已损坏，从备份 %s 恢复（%s）",
+                           path, backup.name, reason)
+            return dict(data)
+    if kind == "pool":
+        _quarantine(path, reason)
+        _RECOVERED.append(str(path))
+        logger.warning(
+            "状态文件 %s 已损坏且没有可用备份：按空池加载，随后按 %s 重建绑定"
+            "（不会放宽设备上限）", path, Path(path).with_name("qimei_table.json").name)
+        return {}
+    raise QimeiPoolError("%s 不是合法 JSON：%s" % (path, reason))
+
+
+def _read_json(path: Path, *, kind: str = "data") -> dict:
+    """读状态文件；坏文件按 `_recover_json` 的顺序恢复，不再直接打死启动。
+
+    ## 为什么要自愈而不是「坏了就报错退出」
+
+    桌面客户端里这个文件由**多个线程/进程**共写（保活、轮换、请求路径）。
+    Windows 上旧双文件模式没有跨进程锁（`fcntl` 只在 POSIX 有），一次中断
+    就会留下半截文件；此时把整个本地服务打死，用户看到的只是「退出码 3」
+    加一份看不懂的 JSON 报错，**控制台连不上、改不回来**。
+    所以：池可恢复 -> 恢复并写回；表不可恢复且无备份 -> 仍然报错（宁可停）。
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -289,10 +383,33 @@ def _read_json(path: Path) -> dict:
     try:
         data = json.loads(text)
     except ValueError as exc:
-        raise QimeiPoolError("%s 不是合法 JSON：%s" % (path, exc)) from exc
+        return _recover_json(path, str(exc), kind=kind)
     if not isinstance(data, dict):
-        raise QimeiPoolError("%s 顶层必须是对象（uid -> qimei）" % path)
+        return _recover_json(path, "顶层不是对象", kind=kind)
     return data
+
+
+def _replace_with_retry(tmp: Path, path: Path, *, attempts: int = 25) -> None:
+    """`os.replace(tmp, path)`，Windows 上对「目标正被别的句柄打开」重试。
+
+    为什么需要重试：Windows 不允许替换一个还有打开句柄的文件，而读侧（探活、
+    控制台列表、另一次加载）随时可能正打开它。原来第一次 EACCES 就直接落到
+    "就地回填"，而那条路径**没有原子性** —— 并发下就是半截文件的来源。
+    先按退避重试把绝大多数情况留在原子路径上，仍然失败才走回填（且回填后立即校验）。
+    """
+    delay = 0.04
+    for index in range(attempts):
+        try:
+            _REPLACE(tmp, path)
+            return
+        except OSError as exc:
+            # 只有 Windows 的"文件被占用"值得重试；EBUSY/EXDEV 是 bind mount，
+            # 重试多少次都不会变，直接交给调用方的回填分支。
+            transient = os.name == "nt" and exc.errno in (errno.EACCES, errno.EPERM)
+            if not transient or index == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.4, 0.25)
 
 
 def _dump_json(path: Path, data: dict) -> None:
@@ -308,8 +425,22 @@ def _dump_json(path: Path, data: dict) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
+        # 换掉目标之前，先把**当前这份可解析的内容**留成 .bak：
+        # 下一轮写入如果被中断（Windows 上就地回填路径尤其危险），恢复逻辑
+        # 至少有上一份好状态可退，而不是只能重建。
+        backup = _backup_path(path)
+        if path.is_file():
+            try:
+                previous = path.read_text(encoding="utf-8")
+            except OSError:
+                previous = ""
+            if _json_dict_of(previous) is not None:
+                try:
+                    shutil.copyfile(path, backup)
+                except OSError:
+                    logger.debug("备份上一份状态失败：%s", backup, exc_info=True)
         try:
-            _REPLACE(tmp, path)
+            _replace_with_retry(tmp, path)
         except OSError as exc:
             # 容器里 qimei_table.json / qimei_pool.json 是单文件 bind mount，
             # 对挂载点 rename 会 EBUSY。内容已整份写进 tmp 并 fsync，这里
@@ -331,6 +462,13 @@ def _dump_json(path: Path, data: dict) -> None:
                 os.fsync(out_fd)
             finally:
                 os.close(out_fd)
+            # 就地写没有原子性：中断会留下"新内容前半 + 旧内容尾巴"，正是
+            # 现场那个 302 字节半截文件。这里立刻回读一遍，写坏了当场报错，
+            # 不把一份不可解析的文件留给下一个进程。
+            if _json_dict_of(path.read_text(encoding="utf-8")) is None:
+                raise QimeiError(
+                    "就地写入 %s 后内容不可解析（磁盘满或被中断），已保留 %s 作为备份"
+                    % (path, _backup_path(path).name))
             logger.debug("qimei 状态文件是 bind mount，已就地写入 %s", path)
         os.chmod(path, 0o600)
         try:  # Windows 不允许对目录 open()，生产 Linux 才有这一步
@@ -352,7 +490,19 @@ def _dump_json(path: Path, data: dict) -> None:
 
 @contextlib.contextmanager
 def _locked(state_dir: Path):
-    """跨进程串行化分配（容器里多线程 / 宿主 CLI 同时跑）。"""
+    """跨进程串行化分配（容器里多线程 / 宿主 CLI / 桌面端同进程多线程）。
+
+    ## Windows 上也必须真的锁住
+
+    这里原来只认 `fcntl.flock`，而 Windows 上 `fcntl` 的导入结果是 `None`，
+    于是 `_locked()` 变成空实现：保活任务、设备轮换、请求路径三处可以同时
+    `_dump_json` 同一个 `qimei_pool.json`。两条写入交错时（一条 rename、另一条
+    走就地回填）就会产出半截文件 —— 现场那份 `qimei_pool.json` 断在
+    `"source": "generated"` 后面，就是这类的典型形态。
+
+    桌面端（Windows）改用 `msvcrt.locking` 对锁文件的 1 个字节加排他锁，
+    语义与 `flock` 一致：进程退出/句柄关闭自动释放。
+    """
     snapshot = _snapshot_path()
     if snapshot is not None:
         support = _snapshot_support()
@@ -367,16 +517,57 @@ def _locked(state_dir: Path):
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         os.chmod(path, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        release = _acquire_file_lock(fd)
         yield
     finally:
-        if fcntl is not None:
+        try:
+            release()
+        except (OSError, UnboundLocalError):
+            pass
+        os.close(fd)
+
+
+def _acquire_file_lock(fd: int):
+    """锁住这个 fd（POSIX：flock；Windows：msvcrt 字节区间锁）。
+
+    返回释放函数。两边都拿不到锁时退化成"只在进程内串行"（线程锁），
+    至少不会让同一进程的两个线程同时写同一份状态文件。
+    """
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+        def _release_posix() -> None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+        return _release_posix
+    if msvcrt is not None:
+        # LK_LOCK 自己会重试 10 次（每次 1 秒）后抛 OSError；长事务/多进程排队
+        # 时再套一层，避免一次等不到就整条链路失败。
+        deadline = time.monotonic() + 30.0
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    logger.warning("等待 qimei 状态锁超时，退化为进程内串行")
+                    break
+                time.sleep(0.05)
+
+        def _release_windows() -> None:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass
-        os.close(fd)
+
+        return _release_windows
+
+    def _release_noop() -> None:
+        return None
+
+    return _release_noop
 
 
 # ---------------------------------------------------------------------------
@@ -438,8 +629,13 @@ def load_state(state_dir=None, *, table_path=None, pool_path=None) -> State:
             revision=payload["revision"], metadata=payload.get("metadata"))
     tp = _table_path(state_dir, table_path)
     pp = _pool_path(state_dir, pool_path)
-    return _normalise_state(_read_json(tp), _read_json(pp), table_path=tp,
-                            pool_path=pp, default_ts=_mtime_iso(tp) or _now())
+    recovered_before = len(_RECOVERED)
+    state = _normalise_state(_read_json(tp, kind="table"), _read_json(pp, kind="pool"),
+                             table_path=tp, pool_path=pp,
+                             default_ts=_mtime_iso(tp) or _now())
+    # 本轮加载救过坏文件：告诉调用方（validate_or_raise 会立刻写回）。
+    state.recovered = len(_RECOVERED) != recovered_before
+    return state
 
 
 def _file_version(path: Path, *, missing_ok: bool) -> tuple:
@@ -627,11 +823,61 @@ def _normalise_state(raw_table, raw_pool, *, table_path, pool_path, default_ts,
 
 
 def validate_or_raise(state_dir=None) -> State:
-    """启动钩子：池不合法就抛 QimeiPoolError。"""
+    """启动钩子：池不合法就抛 QimeiPoolError；可自愈的坏文件当场写回。
+
+    区分两件事：
+
+    * **坏文件**（半截 JSON、被别的进程写坏）—— 池可恢复，表有备份可恢复。
+      恢复完必须**立刻落盘**，否则每个请求都会重走一遍恢复、下一个进程
+      还会再看到坏文件（现场就是这个循环：一开机就退出码 3）。
+    * **状态违规**（一台设备挂超过上限、表/池互相矛盾）—— 仍然抛错拒绝启动，
+      那是硬约束，自愈不允许碰。
+    """
     state = load_state(state_dir)
+    if state.recovered and state.snapshot_path is None:
+        try:
+            with _locked(_state_dir(state_dir)):
+                fresh = load_state(state_dir)
+                save_state(fresh)
+            state = fresh
+            logger.warning(
+                "qimei 状态文件自愈完成并已写回：设备 %d 台 / 绑定 %d 个（%s）",
+                len(state.pool), len(state.table), state.pool_path)
+        except Exception:  # noqa: BLE001 - 写回失败不阻断启动，内存态可用
+            logger.exception("qimei 状态文件自愈写回失败（内存态继续使用）")
     logger.info("qimei 池校验通过：设备 %d 台 / 绑定 %d 个（上限 %d 号/台）",
                 len(state.pool), len(state.table), owner_limit())
     return state
+
+
+def repair_state(*, state_dir=None, dry_run: bool = False) -> dict:
+    """修复损坏的状态文件并写回（幂等，可反复跑；`--repair-state` 的入口）。
+
+    与 `validate_or_raise` 的区别：那个是启动钩子（顺手自愈、失败不阻断），
+    这个是**运维手改**用的：会在锁内跑，把坏文件隔离、按备份/表恢复、写回后
+    再复验一遍，并把每一步的结论打成 JSON 便于贴到工单里。
+    """
+    events_before = len(_RECOVERED)
+    directory = _state_dir(state_dir)
+    with _locked(directory):
+        state = load_state(state_dir)
+        recovered = list(_RECOVERED[events_before:])
+        written = False
+        if state.recovered and not dry_run:
+            save_state(state)
+            written = True
+        fresh = load_state(state_dir)
+    return {
+        "ok": True,
+        "status": "repaired" if recovered else "already_clean",
+        "dry_run": dry_run,
+        "written": written,
+        "recovered_files": recovered,
+        "devices": len(fresh.pool),
+        "bindings": len(fresh.table),
+        "owner_limit": owner_limit(),
+        "state_dir": str(directory),
+    }
 
 
 def _git_worktree_root(path: Path):
@@ -677,7 +923,18 @@ def _guard_state_write(target: Path) -> None:
 
 
 def save_state(state: State) -> None:
-    """快照模式比较 revision 后整体提交；旧模式先 pool 后 table。"""
+    """快照模式比较 revision 后整体提交；旧模式先 pool 后 table。
+
+    进程内所有写入都要过 `_SAVE_LOCK`：桌面端（Windows）里保活任务、设备轮换、
+    请求路径跑在同一进程的不同线程，而旧双文件模式**没有跨进程锁**，两条写入
+    交错时（一条 rename、一条就地回填）就会产出半截文件 —— 那正是
+    `qimei_pool.json` 断在 `"source": "generated"` 后面的来源。
+    """
+    with _SAVE_LOCK:
+        _save_state_locked(state)
+
+
+def _save_state_locked(state: State) -> None:
     _guard_state_write(state.snapshot_path or state.table_path)
     if state.snapshot_path is not None:
         support = _snapshot_support()
@@ -1844,6 +2101,8 @@ def _build_parser(*, summary_only=False) -> argparse.ArgumentParser:
     action.add_argument("--assign", default="", metavar="UID", help="给单个 uid 分配")
     action.add_argument("--release", default="", metavar="UID", help="回收单个 uid 名额")
     action.add_argument("--sync-pool", action="store_true", help="只把 table 迁移成 pool")
+    action.add_argument("--repair-state", action="store_true",
+                        help="修复损坏的 qimei_table/qimei_pool（坏文件留证、按表重建池、写回前复验）")
     action.add_argument("--serve-generator", action="store_true", help="起宿主生成服务")
     action.add_argument("--migrate-state", action="store_true",
                         help="从旧表/池迁入 QIMEI_SNAPSHOT_PATH，不生成或轮换")
@@ -1986,6 +2245,10 @@ def main(argv=None) -> int:
                 save_state(state)
             print("qimei pool 已同步：设备 %d 台 / 绑定 %d 个"
                   % (len(state.pool), len(state.table)))
+            return 0
+        if args.repair_state:
+            report = repair_state(state_dir=sd, dry_run=args.dry_run)
+            print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         _build_parser().print_help()
         return 0

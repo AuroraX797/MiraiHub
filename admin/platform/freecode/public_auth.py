@@ -43,7 +43,7 @@ def begin(mode: str, db, ip: str) -> dict:
     except Exception:  # noqa: BLE001 - 邀请信息只是附加参数
         invite = {"invite_code": "", "invite_url": "", "enabled": False}
     try:
-        started = fa.start_device_login(invite)
+        started = fa.start_device_login(invite, auto_approve=False)
     except Exception as exc:  # noqa: BLE001 - 上游抖动一律 502，细节不外泄
         logger.warning("FreeCode 公开入口发起设备码失败：%s", exc, exc_info=True)
         raise HTTPException(502, detail="发起 FreeCode 授权失败，请稍后重试") from exc
@@ -56,7 +56,10 @@ def begin(mode: str, db, ip: str) -> dict:
     })
     return {
         "session": sid,
-        "auth_url": str(started.get("verification_uri") or ""),
+        # **带码的完整链接**：`https://freecode.sh/activate?user_code=XXXX`
+        # 直接打开就已经填好授权码，不需要用户手抄 8 位码。
+        "auth_url": str(started.get("verification_uri_complete")
+                        or started.get("verification_uri") or ""),
         "user_code": str(started.get("user_code") or ""),
         "expires_in": int(started.get("expires_in") or 600),
         "interval": int(started.get("interval") or 5),
@@ -76,11 +79,9 @@ def poll(session_id: str, db, info: dict) -> dict:
     try:
         result = fa.poll_device_login(db, device_code)
     except PlatformRejected as exc:
-        if str(getattr(exc, "code", "")) in ("freecode_no_pending",
-                                             "freecode_pending_expired"):
-            return {"status": "failed",
-                    "message": str(getattr(exc, "message", "") or "设备码已过期，请重新发起授权")}
-        return {"status": "pending"}
+        # 设备码丢了 / 过期 / 上游拒绝：都是终态，别让访客一直转圈
+        return {"status": "failed",
+                "message": str(getattr(exc, "message", "") or "设备码已失效，请重新发起授权")}
     except Exception:  # noqa: BLE001 - 上游抖动还能再等一拍
         logger.warning("FreeCode 公开入口轮询失败", exc_info=True)
         return {"status": "pending"}

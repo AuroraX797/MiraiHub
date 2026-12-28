@@ -91,10 +91,22 @@ def public_view(account: Account) -> dict:
     expires_at = fa.expires_at_of(data)
     expires_in = max(0, int(expires_at - time.time())) if expires_at else 0
     slots = data.get("slots") if isinstance(data.get("slots"), dict) else {}
+    profile = _profile_of(data)
+    profile_at = float(data.get("profile_at") or 0)
     return {
         "id": int(account.id or 0),
         "platform": endpoints.PLATFORM,
         "name": account.name or "",
+        # 上游身份：昵称 / 邮箱 / 头像 / 套餐 / 套餐到期。
+        # 这几个字段是**账号卡片与详情抽屉**的填充源（控制台早就在读
+        # `plan` / `plan_expires_at` / `email`，只是这边以前没给，
+        # 于是 FreeCode 的号永远只有一行「FreeCode + fc:xxx」）。
+        "nickname": str(profile.get("name") or ""),
+        "email": str(profile.get("email") or ""),
+        "avatar": str(profile.get("image") or ""),
+        "plan": str(profile.get("tier") or ""),
+        "plan_expires_at": str(profile.get("expiresAt") or ""),
+        "profile_at": profile_at,
         "uid": account.uid or "",
         "status": account.status or "active",
         "expires_at": expires_at,
@@ -331,6 +343,9 @@ def refresh_account(db, account_id: int) -> dict:
             _apply_slots(account, slots)
         account.credits_synced_at = datetime.utcnow()
         db.commit()
+    if profile:
+        # 顺带把默认名换成上游昵称（用户改过的名字不动）
+        fa.rename_from_profile(db, account, profile)
     percent, used, resets = _usage_percent(data)
     return {"ok": True, "account_id": account.id,
             "expires_at": fa.expires_at_of(data),

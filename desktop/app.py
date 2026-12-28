@@ -4,6 +4,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -479,6 +480,58 @@ _ACTION_FOR = {"start": "stop", "stop": "stop", "quit": "stop",
 
 #: 动作 -> 主标题（计划任务 4 第 7 条的示例文案）。
 _HEADLINE = {"stop": "服务正在停止", "restart": "正在重启本地服务", "update": "正在准备更新"}
+
+#: 退出码释义：诊断报告里直接给出「这个码什么意思、下一步看哪里」。
+#:
+#: 只对**已知**的码写解释（未知码不猜）。3 是 uvicorn 启动钩子抛错
+#: （lifespan startup failed）—— 现场最常见的是某个平台装配失败。
+_EXIT_CODE_HINTS = {
+    3: "服务启动自检失败（lifespan 启动钩子抛错）：看下方最后一条 ERROR，"
+       "通常是某个平台装配失败（例如 marvis 的 qimei 池文件损坏）",
+    1: "运行器自身异常退出：看下方 Traceback",
+    75: "已受理的计划重启（正常，不是故障）",
+    0: "正常停止",
+}
+
+#: 日志尾部里值得单独拎出来的行。
+_LOG_ERROR_RE = re.compile(r"(ERROR|CRITICAL|Traceback \(most recent call last\))")
+
+
+def _decode_log_tail(raw, *, partial_head=False):
+    """日志尾部解码：UTF-8 优先，其次 GB18030，最后带替换字符兜底。
+
+    为什么不能只按 UTF-8 解：1.9.0 之前后端子进程用**系统 locale**（中文 Windows
+    是 cp936）写 stdout，日志里整段中文变成 `ƽ̨����ʧ��`。修复后新日志是 UTF-8，
+    但用户手上已有的旧日志还混着 GBK —— 排障报告两种都要能读。
+
+    `partial_head`：从文件中间 seek 进去时第一行是半截的（可能切在一个多字节字符
+    中间），逐字节严格解码会误判成 GBK。丢掉这半行再判。
+    """
+    if partial_head:
+        cut = raw.find(b"\n")
+        if cut >= 0:
+            raw = raw[cut + 1:]
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _last_error_line(text):
+    """从日志尾部挑最后一条错误行（异常类型/信息优先）。"""
+    candidate = ""
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped or not _LOG_ERROR_RE.search(stripped):
+            continue
+        if "SystemExit" in stripped:          # 运行器的收尾日志，不是根因
+            continue
+        candidate = stripped
+        break
+    return candidate[:400]
+
 
 logger = logging.getLogger("desktop")
 
@@ -1465,14 +1518,23 @@ class DesktopAPI:
         if not getattr(sys, "frozen", False):
             command.append(str(ROOT / "desktop_entry.py"))
         command += ["--backend", str(port)]
+        # `PYTHONIOENCODING` / `PYTHONUNBUFFERED` 必须在**子进程启动前**进环境：
+        # 后端是独立解释器，日志走 stdout -> logs/backend.log。Windows 上子进程
+        # 的 stdio 编码由启动时的 locale 决定（中文系统 cp936），而日志文件按
+        # UTF-8 写、按 UTF-8 读，于是诊断报告里整段是 `ƽ̨����ʧ��` 这种乱码 ——
+        # 排障时最关键的那一行反而不可读。加 `-u` 语义则保证崩溃前的最后几行
+        # 不会被 8KB 缓冲区吞掉（进程被强杀时尤其明显）。
         env = dict(os.environ, **control_env,
-                   WB_DESKTOP_PARENT=str(os.getpid()), WB_DESKTOP_BOOT=nonce)
+                   WB_DESKTOP_PARENT=str(os.getpid()), WB_DESKTOP_BOOT=nonce,
+                   PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+                   PYTHONUTF8="1")
         return Generation(instance_id=instance_id, nonce=nonce, port=port,
                           control_dir=control_dir, authkey=control_env[control.AUTHKEY_ENV],
                           env=env, command=command)
 
     def _spawn_backend(self, generation):
-        output = (self.base / "logs/backend.log").open("w", encoding="utf-8")
+        output = (self.base / "logs/backend.log").open(
+            "w", encoding="utf-8", errors="replace")
         try:
             return subprocess.Popen(
                 generation.command, env=generation.env, stdout=output, stderr=output,
@@ -1916,15 +1978,22 @@ class DesktopAPI:
             code = self._poll(generation)
             report += "服务进程：PID %s，退出码 %s（None 表示运行中），端口 %s\n" % (
                 getattr(generation.process, "pid", "?"), code, generation.port)
+            hint = _EXIT_CODE_HINTS.get(code)
+            if hint:
+                report += "退出码释义：%s\n" % hint
         if snapshot:
             report += "最近快照：%s\n" % json.dumps(
                 {name: snapshot.get(name) for name in SNAPSHOT_FIELDS}, ensure_ascii=False)
         log = self.base / "logs/backend.log"
         if log.is_file():
             with log.open("rb") as source:
-                source.seek(max(0, log.stat().st_size - 8192))
-                report += "\n本地服务日志末尾（凭据脱敏）：\n" + source.read(8192).decode(
-                    "utf-8", errors="replace")
+                start = max(0, log.stat().st_size - 8192)
+                source.seek(start)
+                tail = _decode_log_tail(source.read(8192), partial_head=start > 0)
+            last_error = _last_error_line(tail)
+            if last_error:
+                report += "\n最后一条错误：%s\n" % last_error
+            report += "\n本地服务日志末尾（凭据脱敏）：\n" + tail
         return {"report": safe_error_text(report)}
 
     def open_console(self):

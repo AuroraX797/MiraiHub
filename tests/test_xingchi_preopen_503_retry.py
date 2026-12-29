@@ -63,7 +63,15 @@ def test_503_then_success_reenters_native_admission(h, waits, pool_size, stream)
     async def check():
         response = await h.forward(stream=stream)
         if stream:
+            assert response.headers["Cache-Control"] == "no-store, no-transform"
+            assert response.headers["X-Accel-Buffering"] == "no"
+            assert response.headers["Content-Type"].startswith("text/event-stream")
+            assert "Content-Length" not in response.headers
+            assert "Content-Encoding" not in response.headers
             await lease.consume(response)
+        else:
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.headers["Content-Type"].startswith("application/json")
         assert response.status_code == 200
         assert len(h.opens) == len(selected) == 2
         assert waits.delays == [0.25]
@@ -270,6 +278,25 @@ def test_unbounded_error_classification_is_not_replayed(h, waits, body):
         assert waits.delays == []
 
     h.run(check())
+
+
+def test_incomplete_503_is_not_replayed(h, waits):
+    def interrupted(*args, **kwargs):
+        raise lease.gw.client.UpstreamError(503, "", body_incomplete=True, retry_after=1)
+
+    h.transport = interrupted
+
+    async def check():
+        response = await h.forward()
+        assert response.status_code == 503
+        assert len(h.opens) == 1 and not waits.delays
+
+    h.run(check())
+
+
+def test_depth_guard_ignores_brackets_in_a_string(h):
+    encoded = json.dumps({"text": '"[' * 800 + "]" * 800})
+    assert lease.gw._retryable_preopen_503(lease.gw.client.UpstreamError(503, encoded))
 
 
 @pytest.mark.parametrize('status', [400, 500, 502, 504])

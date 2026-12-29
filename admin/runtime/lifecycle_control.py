@@ -1122,7 +1122,7 @@ class WorkerControlServer:
                 logger.debug("关闭控制端点失败（忽略）")
         thread = self._thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=1.0)
+            thread.join(timeout=0.2)
         self._thread = None
         self._listener = None
         pool, self._pool = self._pool, None

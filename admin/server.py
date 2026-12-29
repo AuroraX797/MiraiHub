@@ -1162,6 +1162,12 @@ async def graceful_shutdown():
     lifecycle = get_lifecycle()
     order = []
 
+    try:
+        from admin import loop_watch
+        loop_watch.mute("shutdown")
+    except Exception:  # noqa: BLE001
+        pass
+
     probe = _DEGRADED_PROBE
     if probe is not None:
         probe.stop()
@@ -1178,47 +1184,45 @@ async def graceful_shutdown():
     rollup.stop_backfill_thread()
     try:
         from admin.platform.xingchi.services import rewards as xrewards
-        # Seal before cancelling delayed catchup. Running work keeps its job
-        # lease and participates in the normal drain; joining is off-loop.
-        await asyncio.to_thread(xrewards.stop_startup_catchup, 1.0)
+        # 强制退出：只发取消意图并做最多 0.2s 的线程内等待；外层再兜 1s 超时，
+        # 防止默认线程池被卡死的上游请求占满时 to_thread 排队把 shutdown 卡住。
+        await asyncio.wait_for(
+            asyncio.to_thread(xrewards.stop_startup_catchup, 0.2), timeout=1.0)
     except Exception:  # noqa: BLE001 - retain the established shutdown sequence
-        logger.exception("关闭星驰启动奖励补跑失败（继续排空）")
+        logger.debug("关闭星驰启动奖励补跑跳过等待", exc_info=True)
     try:
         from admin.platform.xingchi.services import balance as xbalance
-        await asyncio.to_thread(xbalance.stop, 1.0)
+        await asyncio.wait_for(
+            asyncio.to_thread(xbalance.stop, 0.2), timeout=1.0)
     except Exception:  # noqa: BLE001 - the admitted job remains visible to drain
-        logger.exception("关闭星驰余额维护失败（继续排空）")
+        logger.debug("关闭星驰余额维护跳过等待", exc_info=True)
     try:
         from admin.platform.xingchi.services import healthcheck as xhealth
-        await asyncio.to_thread(xhealth.stop, 1.0)
+        await asyncio.wait_for(
+            asyncio.to_thread(xhealth.stop, 0.2), timeout=1.0)
     except Exception:  # noqa: BLE001 - 探针线程是 daemon，不 join 也能退出
-        logger.exception("关闭星驰上游健康看门狗失败（继续排空）")
+        logger.debug("关闭星驰上游健康看门狗跳过等待", exc_info=True)
 
-    timeout = _shutdown_drain_timeout()
     timed_out = False
     pending = lifecycle.snapshot()
     if pending["active_requests"] or pending["active_jobs"]:
-        logger.info(
-            "关闭：仍有 %d 个请求、%d 个后台任务在跑，等它们结束（上限 %.0fs）：%s",
-            pending["active_requests"], pending["active_jobs"], timeout,
+        logger.warning(
+            "关闭：仍有 %d 个请求、%d 个后台任务在跑，强制退出不等待：%s",
+            pending["active_requests"], pending["active_jobs"],
             _describe_leases(lifecycle))
-    try:
-        if timeout > 0:
-            await asyncio.wait_for(lifecycle.wait_empty(), timeout)
-        else:
-            await lifecycle.wait_empty()
-    except (asyncio.TimeoutError, TimeoutError):
-        timed_out = True
-        # 超时必须说清"是谁没还租约"：只说"超时"等于什么都没说，下一次还是查不出来。
-        logger.warning("关闭时等待在途工作超时（%.0fs），继续收尾：%s；未释放的租约：%s",
-                       timeout, lifecycle.snapshot(), _describe_leases(lifecycle))
     order.append("drained")
 
     lifecycle.mark_stopping()
 
-    await _flush_ip_activity()
+    try:
+        await asyncio.wait_for(_flush_ip_activity(), timeout=1.0)
+    except Exception:  # noqa: BLE001 - 刷盘超时也不挡退出
+        pass
     order.append("ip_activity")
-    await _stop_upstream_connections()
+    try:
+        await asyncio.wait_for(_stop_upstream_connections(), timeout=1.0)
+    except Exception:  # noqa: BLE001 - 连接池关闭超时也不挡退出
+        pass
     order.append("upstream_pool")
     await _stop_loop_watch()
     order.append("loop_watch")

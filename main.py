@@ -1573,10 +1573,12 @@ def _terminate_tree(pid: int) -> None:
     if os.name == "nt":
         # /T 连子进程一起收；必须带 /F —— 控制台进程对不带 /F 的 taskkill
         # 通常不响应（会回一句 could not be terminated）。
-        _run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=20.0)
+        _run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=5.0)
         return
     # POSIX：优先整组结束（子进程以 start_new_session 启动、自成进程组）
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not _pid_alive(pid):
+            return
         try:
             os.killpg(os.getpgid(pid), sig)
         except Exception:
@@ -1586,7 +1588,9 @@ def _terminate_tree(pid: int) -> None:
                 return
             except Exception:
                 return
-        time.sleep(1.0 if sig == signal.SIGTERM else 0.3)
+        deadline = time.monotonic() + (0.8 if sig == signal.SIGTERM else 0.2)
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.05)
 
 
 def _wait_port_released(host: str, port: int, timeout: float) -> bool:
@@ -1982,13 +1986,34 @@ class Supervisor:
             if self._finished:
                 return self._refuse("already_stopped")
             if self._action is not None:
+                # 第二次 Ctrl+C / SIGTERM：不再走幂等拒绝，直接强杀 worker 进程树。
+                if source.startswith("signal-") or source == "keyboard":
+                    self._intent = "stop"
+                    self._action = "stop"
+                    self._operation_id = "stop-" + secrets.token_hex(6)
+                    self._operation_since = time.monotonic()
+                    self._stop_context = {
+                        "owner_identity": self.identity,
+                        "operation_id": self._operation_id,
+                        "generation": self._generation,
+                        "instance_id": self._instance_id,
+                        "popen": self._popen,
+                        "spawn_context": self._spawn_context,
+                    }
+                    self._force_requested = True
+                    self._force_done = False
+                    _log("[main] 收到第 2 次停止信号：立即强制结束 worker 进程树")
+                    return self._receipt(accepted=True, duplicate=False, action="stop")
                 if self._operation_id == operation_id and self._action == action:
                     return self._receipt(accepted=True, duplicate=True, action=action)
                 return self._refuse("conflict")
             self._action = action
             self._operation_id = operation_id
             self._operation_since = time.monotonic()
-            self._force_requested = False
+            # 停止（含 Ctrl+C / SIGTERM）一律强制收尾：不排队排空旧任务，立刻
+            # 投递强退意图，由 _apply_force 结束 worker 进程树。重启保留原流程，
+            # 但由 worker 自身的强制退出在 2 秒内退完（见 managed_worker）。
+            self._force_requested = (action == "stop")
             self._force_done = False
             if action == "stop":
                 self._intent = "stop"
@@ -2504,7 +2529,7 @@ class Supervisor:
             if child_pid:
                 _terminate_tree(int(child_pid))
             try:
-                popen.wait(timeout=10)
+                popen.wait(timeout=3)
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -2655,8 +2680,6 @@ def _stop_owner(record, args) -> int:
     if client is None:
         _log("[main] 既有实例的控制凭证缺失：保留它，不做处置。")
         return EXIT_UNREACHABLE
-    force = bool(getattr(args, "force", False))
-    confirm = bool(getattr(args, "confirm", False))
     try:
         current = client.status()
     except Exception as exc:  # noqa: BLE001 - 只是这次问不到
@@ -2667,31 +2690,7 @@ def _stop_owner(record, args) -> int:
         _log("[main] 所有者状态暂不可用（pid %d）：保留它，不做破坏性处置。" % owner_pid)
         return EXIT_UNREACHABLE
     operation = (current or {}).get("operation_id")
-    if force:
-        remaining = (current or {})
-        if not confirm:
-            _log("[main] 强制结束必须显式确认。当前操作 operation_id=%s，"
-                 "剩余 %s 个请求、%s 个后台任务"
-                 % (operation, remaining.get("active_requests"),
-                    remaining.get("active_jobs")))
-            _log("[main]   确认要中断这些工作再执行："
-                 "python main.py --stop --port %d --force --confirm" % port)
-            return EXIT_REFUSED
-        if not operation:
-            _log("[main] 当前没有进行中的操作，不需要强制结束。"
-                 "普通停止：python main.py --stop --port %d" % port)
-            return EXIT_REFUSED
-        try:
-            client.force(operation, remaining.get("instance_id") or "", True)
-        except control.ControlUnavailable as exc:
-            _log("[main] 控制通道暂时不可用（%s）：保留原实例。" % exc.reason)
-            return EXIT_UNREACHABLE
-        except control.ControlRefused as exc:
-            _log("[main] 强制结束被拒绝（%s）：以所有者当前状态为准。" % exc.reason)
-            return EXIT_REFUSED
-        _log("[main] 已请求强制结束 operation_id=%s（绑定当前代 %s）"
-             % (operation, remaining.get("instance_id") or "-"))
-    else:
+    if not operation:
         try:
             receipt = client.begin("stop", "stop-" + secrets.token_hex(6))
         except control.ControlUnavailable as exc:
@@ -2700,21 +2699,25 @@ def _stop_owner(record, args) -> int:
             return EXIT_UNREACHABLE
         except control.ControlRefused as exc:
             snapshot = exc.snapshot or {}
-            _log("[main] 所有者拒绝了停止请求（%s）：当前操作 operation_id=%s、阶段 %s"
+            _log("[main] 所有者拒绝了停止请求（%s）：当前操作 operation_id=%s、阶段 %s，直接结束进程树"
                  % (exc.reason, snapshot.get("operation_id"), snapshot.get("phase")))
-            _log("[main]    → 等它完成，或确认后强退："
-                 "python main.py --stop --port %d --force --confirm" % port)
-            return EXIT_REFUSED
-        operation = receipt.get("operation_id") or operation
-        _log("[main] 已受理停止请求 operation_id=%s（所有者 pid %d，第 %s 代）"
+            _terminate_tree(owner_pid)
+            operation = operation or ("stop-" + secrets.token_hex(6))
+        else:
+            operation = receipt.get("operation_id") or operation
+            _log("[main] 已受理停止请求 operation_id=%s（所有者 pid %d，第 %s 代）：强制退出"
+                 % (operation, owner_pid, (current or {}).get("generation") or "-"))
+    else:
+        operation = operation or ("stop-" + secrets.token_hex(6))
+        _log("[main] 已有停止/重启在进行 operation_id=%s（所有者 pid %d，第 %s 代），直接结束"
              % (operation, owner_pid, (current or {}).get("generation") or "-"))
 
     started = time.monotonic()
     limit = 0.0
     try:
-        limit = float(getattr(args, "wait_timeout", 0) or 0)
+        limit = float(getattr(args, "wait_timeout", 0) or 10.0)
     except (TypeError, ValueError):
-        limit = 0.0
+        limit = 10.0
     last_note = 0.0
     while True:
         if not _pid_alive(owner_pid):
@@ -2732,11 +2735,14 @@ def _stop_owner(record, args) -> int:
                  % (_phase_word(live.get("phase")), live.get("active_requests"),
                     live.get("active_jobs"), now - started, operation))
         if limit and (now - started) > limit:
-            _log("[main] 仍在排空：没有强退，也没有结束任何进程。"
-                 "稍后再查： python main.py --status --port %d" % port)
-            return EXIT_BUSY
-        time.sleep(0.5)
-    if not _wait_port_released(host, port, 10.0):
+            _log("[main] 停止超过 %.0f 秒未退出，强制结束所有者进程树（pid %d）" % (limit, owner_pid))
+            child_pid = int((current or {}).get("child_pid") or 0)
+            if child_pid:
+                _terminate_tree(child_pid)
+            _terminate_tree(owner_pid)
+            break
+        time.sleep(0.2)
+    if not _wait_port_released(host, port, 5.0):
         _log("[main] 所有者进程已退出，但端口 %d 仍被占用：请检查是否有其它程序在监听。"
              % port)
         return EXIT_UNMANAGED
@@ -3443,7 +3449,7 @@ def _main_inner(early_argv: list, argv) -> int:
     ap.add_argument("--confirm", action="store_true",
                     help="与 --stop --force 一起用：确认中断当前一代的在途工作")
     ap.add_argument("--stop", action="store_true",
-                    help="停止本部署运行中的所有者（先排空，不强杀）")
+                    help="停止本部署运行中的所有者（强制立即退出，不等后台任务）")
     ap.add_argument("--status", action="store_true",
                     help="查询本部署所有者状态（脚本探活用；配 --json 输出一行 JSON）")
     ap.add_argument("--clean-stale", action="store_true",
@@ -3455,7 +3461,7 @@ def _main_inner(early_argv: list, argv) -> int:
     ap.add_argument("--json", action="store_true",
                     help="与 --status 一起用：只输出一行 JSON")
     ap.add_argument("--wait-timeout", type=float, default=0.0,
-                    help="等待排空/重启的最长秒数；0（默认）表示不限，绝不自动强退")
+                    help="--stop 等待进程退出的秒数，超过即强制结束进程树；0（默认）= 10 秒")
     args = ap.parse_args(argv)
     # --reload 与 --restart 完全同一路径：只是让人按「重载」的语义去用。
     if getattr(args, "reload", False):

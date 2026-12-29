@@ -13,8 +13,8 @@ server.should_exit = True"握在自己手里：
 
 1. 运行器建好**仅本机**控制端点（admin/lifecycle_control.py），再开始接业务；
 2. 收到 BEGIN（Web 路由或父进程）就封口，然后 await lifecycle.wait_empty()；
-3. 归零后（且原 HTTP 重启响应已写出）才在 Uvicorn 自己的事件循环里设置
-   server.should_exit = True，让 Uvicorn 正常走完 lifespan shutdown；
+3. stop/restart/update 一律强制退出：不等业务租约归零，只给 HTTP 重启
+   响应门一个极短的回执发送窗口，然后置 should_exit/force_exit 并关闭连接；
 4. 退出码说明这次退出的性质：正常停止 0、受理的计划重启 75、其余异常沿用
    原错误码（Uvicorn 启动失败仍是 3）。
 
@@ -77,6 +77,9 @@ DEFAULT_DRAIN_TIMEOUT = 15.0
 #: 按 Ctrl+C 的人是在当下就要它停，跟后台点 --stop 不是同一种耐心。
 SIGNAL_DRAIN_ENV = "WB_SIGNAL_DRAIN_TIMEOUT"
 DEFAULT_SIGNAL_DRAIN = 8.0
+
+#: 强制退出前给「HTTP 重启响应门」发送回执的最长秒数（不是排空业务的时间）。
+RESPONSE_GATE_TIMEOUT = 2.0
 
 
 def _graceful_timeout(value):
@@ -151,26 +154,25 @@ def _run_with_loop_factory(coro, factory):
 
 
 def _run_legacy(coro, factory):
-    """3.12 以下：重实现 `asyncio.run` 的等价语义（含完整收尾）。"""
+    """3.12 以下：跑完事件循环后关闭 loop，但不 join 默认线程池。
+
+    `loop.shutdown_default_executor()` 会等所有工作线程跑完当前任务；只要有一
+    条线程卡在 SSL 握手，进程就会被多拖几十秒。worker 退出直接靠随后的
+    `os._exit` 收尾，这里只做非阻塞的 executor 关闭与取消剩余协程。
+    """
     loop = factory() if factory is not None else asyncio.new_event_loop()
     try:
         asyncio.set_event_loop(loop)
         try:
             return loop.run_until_complete(coro)
         finally:
+            try:
+                executor = loop.get_default_executor()
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
             _cancel_pending(loop)
-            for closing in (loop.shutdown_asyncgens,):
-                if callable(closing):
-                    try:
-                        loop.run_until_complete(closing())
-                    except Exception:  # noqa: BLE001 - 收尾失败不覆盖退出结果
-                        pass
-            shutdown_default = getattr(loop, "shutdown_default_executor", None)
-            if callable(shutdown_default):
-                try:
-                    loop.run_until_complete(shutdown_default())
-                except Exception:  # noqa: BLE001 - 线程池里已经是别人在退
-                    pass
     finally:
         asyncio.set_event_loop(None)
         try:
@@ -486,6 +488,28 @@ class ManagedWorker:
             return EXIT_FAILURE
         finally:
             _ACTIVE = None
+            self._force_process_exit()
+
+    def _force_process_exit(self) -> None:
+        """uvicorn 已停监听后立刻结束进程，跳过 Python `atexit` 的线程池 join。
+
+        现场：worker 的默认线程池跑同步上游调用，某条线程卡在 SSL 握手
+        （`_ssl.c:990: The handshake operation timed out`）里几十秒。即便 server
+        已经走完 shutdown，Python 解释器退出前仍会执行
+        `concurrent.futures.thread._python_exit` → `t.join()`，把进程再拖住
+        几十秒，`loop_watch` 也因此误报「事件循环卡死」。
+        """
+        try:
+            code = self._exit_code()
+        except Exception:  # noqa: BLE001 - 退出码兜底为正常停止
+            code = EXIT_OK
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - 流可能已关闭
+            pass
+        if os.getenv("WB_NO_HARD_EXIT", "") not in ("1", "true", "TRUE"):
+            os._exit(code)
 
     async def serve(self) -> int:
         global _ACTIVE
@@ -536,6 +560,18 @@ class ManagedWorker:
         finally:
             self._cancel_stop_watchdog()
             self._cancel_progress()
+            try:
+                executor = self._loop.get_default_executor()
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001 - 关闭阶段只尽力而为
+                pass
+            try:
+                from admin import loop_watch
+
+                loop_watch.mute("process-exit")
+            except Exception:  # noqa: BLE001
+                pass
             if self.control_server is not None:
                 self.control_server.stop()
                 self.control_server = None
@@ -543,8 +579,6 @@ class ManagedWorker:
             tasks = tuple(self._drain_tasks)
             for task in tasks:
                 task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
             control.clear_local_control(self.local)
         return self._exit_code()
 
@@ -652,10 +686,18 @@ class ManagedWorker:
             except Exception:  # noqa: BLE001
                 pass
         else:
-            self._refresh_shutdown_grace()
+            # 强制退出语义：不读面板里的等待秒数，直接置 0 不等旧连接。
+            try:
+                self.config.timeout_graceful_shutdown = 0
+            except Exception:  # noqa: BLE001
+                pass
+            force = True
         # 两个开关都要拨：should_exit 让 uvicorn 开始走 shutdown，
         # force_exit 让它不再等"连接都关完"。lifespan 的关闭顺序照旧执行。
-        self.server.force_exit = force or bool(getattr(self.server, "force_exit", False))
+        try:
+            self.server.force_exit = force or bool(getattr(self.server, "force_exit", False))
+        except Exception:  # noqa: BLE001 - 测试替身可能没有 force_exit 槽位
+            pass
         self.server.should_exit = True
 
     def _emergency_exit(self, signum: int) -> None:
@@ -844,6 +886,19 @@ class ManagedWorker:
         local, lifecycle = self.local, self.lifecycle
         if local is None or local.effective_action() != action:
             return
+        if action in ("stop", "restart", "update"):
+            # 强制退出：不等后台任务/请求租约归零。只给当前 HTTP 响应门一个极短
+            # 窗口把回执写给调用方，然后立刻进入 uvicorn 强制关闭。
+            self._exit_action = action
+            self._retire_drain(self._drain_context)
+            self.drained = False
+            logger.warning(
+                "已受理%s action=%s operation_id=%s source=%s：强制退出，"
+                "不再等待在途请求与后台任务",
+                {"stop": "停止", "restart": "重启", "update": "更新"}.get(action, action),
+                action, operation_id, source)
+            self._schedule_forced_exit(action, operation_id)
+            return
         try:
             instance = self._current_instance(local, lifecycle)
         except Exception:  # noqa: BLE001 - 无身份只可保持观察，不能授权退出
@@ -854,6 +909,34 @@ class ManagedWorker:
         self._exit_action = action
         logger.warning("已受理排空动作 action=%s operation_id=%s source=%s",
                        action, operation_id, source)
+
+    def _schedule_forced_exit(self, action: str, operation_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        async def _run():
+            gate_wait = getattr(self.local, "wait_response_gate", None)
+            if callable(gate_wait):
+                try:
+                    await asyncio.wait_for(gate_wait(), timeout=RESPONSE_GATE_TIMEOUT)
+                except Exception:  # noqa: BLE001 - 超时/异常都不挡退出
+                    pass
+            # 校验仍是同一个待退出操作（防 lifecycle.reset 后的旧任务误杀新代）。
+            if (self._exit_action != action or self.local is None
+                    or self.local.operation_id() != operation_id):
+                return
+            try:
+                mark_stopping = getattr(self.lifecycle, "mark_stopping", None)
+                if callable(mark_stopping):
+                    mark_stopping()
+            except Exception:  # noqa: BLE001
+                pass
+            self._begin_shutdown(force=True)
+
+        task = loop.create_task(_run())
+        self._drain_tasks.add(task)
+        task.add_done_callback(self._drain_tasks.discard)
 
     def _drain_state(self, ctx: _DrainContext):
         if not self._owns_drain(ctx) or ctx.local.operation_id() != ctx.operation_id:
@@ -1125,7 +1208,11 @@ class ManagedWorker:
         snapshot = local.snapshot()
         if snapshot.get("operation_id"):
             # 先到先得：已受理的操作（例如 Web 重启）不被信号改成 stop。
-            logger.info("已有进行中的操作 %s，信号 stop 不覆盖", snapshot.get("operation_id"))
+            logger.warning("已有进行中的操作 %s，信号停止直接强制退出",
+                           snapshot.get("operation_id"))
+            self._exit_action = snapshot.get("action") or "stop"
+            self._retire_drain(self._drain_context)
+            self._begin_shutdown(force=True)
             return
         receipt = local.begin("stop", "signal-" + secrets.token_hex(8), None, source="signal")
         if not receipt.get("ok"):

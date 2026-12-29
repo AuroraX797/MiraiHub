@@ -315,3 +315,183 @@ def overview(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
 @router.get("/credits")
 def credits(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
     return _ops().credits(db)
+
+
+# ---------------------------------------------------------------------------
+# 会员领取状态机与阿里云绑定/激活 + 自动纯协议领取
+# ---------------------------------------------------------------------------
+@router.get("/claim/status")
+def claim_status(uid: str = "", account_id: int = 0, _: bool = Depends(require_admin)):
+    from admin.platform.qwenwork.services import claim_state
+    if account_id:
+        row = claim_state.get_by_account(account_id)
+    elif uid:
+        row = claim_state.get(uid)
+    else:
+        return {"items": claim_state.all_statuses()}
+    row = row or {}
+    if row.get("receipt"):
+        row["receipt"] = _with_image_urls(row["receipt"])
+    return {"status": row, "labels": claim_state.PHASE_LABELS}
+
+
+def _with_image_urls(receipt: dict) -> dict:
+    from urllib.parse import quote
+    out = dict(receipt)
+    shop_img = str(receipt.get("shop_image") or "")
+    my_img = str(receipt.get("my_image") or "")
+    out["shop_image_url"] = (
+        "/api/qwenwork/claim/receipt-image?path=" + quote(shop_img, safe="") if shop_img else "")
+    out["my_image_url"] = (
+        "/api/qwenwork/claim/receipt-image?path=" + quote(my_img, safe="") if my_img else "")
+    return out
+
+
+@router.get("/claim/{acc_id}/receipt")
+def claim_receipt(acc_id: int, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    """查看本次协议提交的回执详情（表单字段 + 上传的店铺/我的页截图）。"""
+    _account_or_404(db, acc_id)
+    from admin.platform.qwenwork.services import claim_state
+    row = claim_state.get_by_account(acc_id) or {}
+    receipt = row.get("receipt")
+    if not isinstance(receipt, dict) or not receipt:
+        # 兜底：老记录或「已领取无需重复」分支没有本地 receipt 时，查上游 merchant-progress + accounts.json 合成
+        try:
+            from admin.platform.qwenwork.services import accounts as qa
+            from admin.platform.qwenwork.services import referral as ref_svc
+            acc = qa.get_account(db, acc_id)
+            creds = qa.credentials_of(acc) if acc else {}
+            web_token = str(creds.get("web_token") or "")
+            if web_token:
+                sess = ref_svc.QwenSession(web_token)
+                st = ref_svc.check_status(sess)
+                if st.get("benefit_received"):
+                    _, prog = sess.request("GET", "/ecommerce/api/v1/merchant-progress")
+                    pdata = ref_svc.unwrap(prog)
+                    receipt = {
+                        "shop_id": pdata.get("pending_shop", {}) and (pdata.get("pending_shop") or {}).get("shop_id") or (st.get("reward_order") or {}).get("order_id") or "",
+                        "shop_name": row.get("shop_name") or "",
+                        "shop_url": row.get("shop_url") or "",
+                        "merchant_account": "",
+                        "shop_platform": "闲鱼",
+                        "evidence_id": "",
+                        "verification_status": "passed",
+                        "submitted_at": "",
+                        "invite_url": ref_svc.INVITE_URL,
+                        "already_had": True,
+                    }
+                    # 尝试从 accounts.json 找同 user_id 或最近一条完整记录
+                    store = ref_svc.ACCOUNT_STORE
+                    if store.exists():
+                        try:
+                            recs = json.loads(store.read_text("utf-8")) or []
+                            uid_str = str(creds.get("uid") or "")
+                            hit = next((r for r in reversed(recs) if str(r.get("user_id")) == uid_str), None)
+                            if hit:
+                                receipt.update({
+                                    "shop_id": hit.get("shop_id") or receipt["shop_id"],
+                                    "shop_name": hit.get("shop_name") or "",
+                                    "shop_url": hit.get("shop_url") or "",
+                                    "merchant_account": hit.get("merchant_account") or "",
+                                    "evidence_id": hit.get("evidence_id") or "",
+                                    "submitted_at": hit.get("claimed_at") or "",
+                                })
+                        except Exception:
+                            pass
+                    receipt = claim_state.set_phase(
+                        str(row.get("uid") or creds.get("uid") or ""), str(row.get("phase") or "already"),
+                        account_id=acc_id, message=str(row.get("message") or ""), receipt=receipt,
+                    ).get("receipt")
+        except Exception:
+            receipt = receipt if isinstance(receipt, dict) else {}
+    return {
+        "ok": True,
+        "phase": row.get("phase") or "",
+        "plan_name": row.get("plan_name") or "",
+        "next_due_date": row.get("next_due_date"),
+        "receipt": _with_image_urls(receipt) if receipt else None,
+    }
+
+
+@router.post("/claim/{acc_id}/receipt/regenerate")
+def claim_receipt_regenerate(acc_id: int, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    """用同一店铺资料重新渲染本地凭证截图（修复旧记录图片未加载出来的问题）。"""
+    _account_or_404(db, acc_id)
+    from admin.platform.qwenwork.services import claim_state
+    from admin.platform.qwenwork.services import referral as ref_svc
+    row = claim_state.get_by_account(acc_id) or {}
+    receipt = row.get("receipt")
+    if not isinstance(receipt, dict) or not receipt.get("shop_id"):
+        raise HTTPException(status_code=404, detail="暂无回执可重新生成截图")
+    import secrets as _secrets
+    from admin.platform.qwenwork.services.referral_evidence import (
+        EvidenceRenderer, gen_shop_identity, load_real_sellers,
+    )
+    uid_key = str(receipt.get("shop_image") or f"{row.get('uid')}/shop-{receipt['shop_id']}.png").split("/")[0]
+    shop_id = str(receipt["shop_id"])
+    main_rel = f"{uid_key}/shop-{shop_id}.png"
+    my_rel = f"{uid_key}/my-{shop_id}.png"
+    main_abs = ref_svc.RECEIPT_DIR / main_rel
+    my_abs = ref_svc.RECEIPT_DIR / my_rel
+    # 用本地图优先渲染；店铺名、链接、闲鱼号沿用原回执保持一致
+    identity = gen_shop_identity(item_count=6, use_local_images=True)
+    if receipt.get("shop_name"):
+        identity["shopName"] = receipt["shop_name"]
+    if receipt.get("shop_url"):
+        identity["shopUrl"] = receipt["shop_url"]
+    if receipt.get("merchant_account"):
+        identity["merchantAccount"] = str(receipt["merchant_account"])
+        identity["shopIdText"] = str(receipt["merchant_account"])
+    with EvidenceRenderer(prefer_cdn=False) as renderer:
+        renderer.render(identity, "shop", main_abs, fmt="png")
+        renderer.render(identity, "my", my_abs, fmt="png")
+    receipt = dict(receipt, shop_image=main_rel, my_image=my_rel)
+    uid_val = str(row.get("uid") or uid_key)
+    claim_state.set_phase(uid_val, str(row.get("phase") or "completed"), account_id=acc_id,
+                          message=str(row.get("message") or ""), receipt=receipt)
+    return {"ok": True, "receipt": _with_image_urls(receipt)}
+
+
+@router.get("/claim/receipt-image")
+def claim_receipt_image(path: str = "", _: bool = Depends(require_admin)):
+    """回执凭证截图（带后台鉴权，路径白名单限制在 evidence/receipts 下）。"""
+    from fastapi.responses import FileResponse
+    from admin.platform.qwenwork.services.referral import get_receipt_image_path
+    p = get_receipt_image_path(path)
+    if p is None:
+        raise HTTPException(status_code=404, detail="截图不存在")
+    return FileResponse(str(p), media_type="image/png",
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+
+@router.post("/claim/{acc_id}/start")
+def claim_start(acc_id: int, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    _account_or_404(db, acc_id)
+    from admin.platform.qwenwork.services import auto_claim
+    started = auto_claim.schedule_auto_claim(acc_id, delay=0.0)
+    from admin.platform.qwenwork.services import claim_state
+    return {"ok": True, "scheduled": started, "status": claim_state.get_by_account(acc_id) or {}}
+
+
+class AliyunBindIn(BaseModel):
+    phone: str = ""
+    code: str = ""
+    captcha_token: str = ""
+    mode: str = "verify"
+
+
+@router.post("/claim/{acc_id}/aliyun")
+async def claim_aliyun(acc_id: int, body: AliyunBindIn, _: bool = Depends(require_admin),
+                       db: Session = Depends(get_db)):
+    """阿里云绑定激活：mode=send 发绑定验证码，mode=verify 校验并绑定后自动领取。"""
+    import asyncio
+
+    _account_or_404(db, acc_id)
+    from admin.platform.qwenwork.services import auto_claim
+    try:
+        return await asyncio.to_thread(
+            auto_claim.bind_aliyun_for_account,
+            acc_id, phone=body.phone, code=body.code,
+            captcha_token=body.captcha_token, mode=body.mode or "verify")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, detail=str(exc)[:200]) from exc

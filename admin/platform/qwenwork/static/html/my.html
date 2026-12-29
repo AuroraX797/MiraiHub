@@ -1,0 +1,985 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>闲鱼 - 我的</title>
+    <script src="vendor/tailwindcss.js"></script>
+    <script src="vendor/html2canvas.min.js"></script>
+    <style>
+        /* 全局字体与基础重置 */
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+            background-color: #e5e7eb;
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            min-height: 100vh;
+        }
+
+        /* 手机容器样式：桌面端带圆角边框与阴影，移动端全屏 */
+        .phone-frame {
+            width: 100%;
+            max-width: 414px;
+            min-height: 100vh;
+            background-color: #f5f5f5;
+            position: relative;
+            overflow-x: hidden;
+            display: flex;
+            flex-direction: column;
+        }
+
+        @media (min-width: 460px) {
+            body {
+                padding: 24px 0;
+            }
+            .phone-frame {
+                min-height: 844px;
+                height: 844px;
+                border-radius: 40px;
+                box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25), 0 0 0 10px #1f2937;
+                overflow: hidden;
+            }
+        }
+
+        /* 可滚动主区域 */
+        .scroll-content {
+            flex: 1;
+            overflow-y: auto;
+            overflow-x: hidden;
+            padding-bottom: 84px;
+            scrollbar-width: none; /* Firefox */
+        }
+        .scroll-content::-webkit-scrollbar {
+            display: none; /* Chrome/Safari */
+        }
+
+        /* 粉色格子纹渐变横幅 */
+        .vip-banner {
+            --vip-c1: #f9d8e6;
+            --vip-c2: #f6c2d8;
+            background-color: var(--vip-c1);
+            background-image:
+                linear-gradient(135deg, rgba(255,255,255,0.45) 25%, transparent 25%),
+                linear-gradient(225deg, rgba(255,255,255,0.45) 25%, transparent 25%),
+                linear-gradient(45deg, rgba(255,255,255,0.45) 25%, transparent 25%),
+                linear-gradient(315deg, rgba(255,255,255,0.45) 25%, var(--vip-c2) 25%);
+            background-position: 10px 0, 10px 0, 0 0, 0 0;
+            background-size: 20px 20px;
+            background-repeat: repeat;
+            position: relative;
+            overflow: hidden;
+        }
+
+        /* 点击按压反馈 */
+        .pressable {
+            transition: transform 0.12s ease, opacity 0.12s ease;
+            cursor: pointer;
+        }
+        .pressable:active {
+            transform: scale(0.95);
+            opacity: 0.85;
+        }
+
+        /* 底部导航栏 */
+        .bottom-nav {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            height: 68px;
+            background-color: #ffffff;
+            border-top: 1px solid #f0f0f0;
+            display: flex;
+            align-items: center;
+            justify-content: space-around;
+            padding-bottom: 10px;
+            z-index: 40;
+        }
+
+        /* 中间突出黄色圆形按钮 */
+        .sell-btn-wrap {
+            position: relative;
+            top: -12px;
+            width: 68px;
+            height: 68px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .sell-btn {
+            width: 60px;
+            height: 60px;
+            border-radius: 50%;
+            background: linear-gradient(180deg, #ffeb3b 0%, #ffe60f 100%);
+            box-shadow: 0 4px 12px rgba(255, 214, 0, 0.45);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #1a1a1a;
+            border: 3px solid #ffffff;
+        }
+
+        /* 底部 Home Indicator */
+        .home-indicator {
+            position: absolute;
+            bottom: 5px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 120px;
+            height: 4px;
+            background-color: #d1d5db;
+            border-radius: 999px;
+            z-index: 50;
+            pointer-events: none;
+        }
+
+        /* 自定义 Toast 提示 */
+        #toast {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%) scale(0.9);
+            background-color: rgba(24, 24, 27, 0.88);
+            color: #ffffff;
+            padding: 10px 18px;
+            border-radius: 12px;
+            font-size: 13px;
+            font-weight: 500;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.2s ease, transform 0.2s ease;
+            z-index: 100;
+            white-space: nowrap;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2);
+        }
+        #toast.show {
+            opacity: 1;
+            transform: translate(-50%, -50%) scale(1);
+        }
+
+        /* 顶部背景渐变过渡 */
+        .top-bg {
+            background: linear-gradient(180deg, #f7f7f7 0%, #f5f5f5 100%);
+        }
+
+        body.capture-mode {
+            padding: 0 !important;
+            margin: 0 !important;
+            background: #f6f6f6 !important;
+            display: block !important;
+        }
+        body.capture-mode .phone-frame {
+            width: 414px !important;
+            max-width: 414px !important;
+            height: 844px !important;
+            min-height: 844px !important;
+            border-radius: 0 !important;
+            box-shadow: none !important;
+            border: none !important;
+            margin: 0 !important;
+        }
+        @media (max-width: 459px) {
+            .phone-frame { height: 100vh !important; max-height: 100vh !important; min-height: 0 !important; overflow: hidden !important; }
+            body { display: block !important; min-height: 100vh !important; padding: 0 !important; background: #f6f6f6 !important; }
+        }
+
+        /* 双击文件时的本地样例，按手机容器宽度排版。 */
+        body.local-demo { background: #edf0f4; color: #222; }
+        .local-demo #app {
+            container-type: inline-size;
+            font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+            -webkit-text-size-adjust: 100%;
+            .scroll-content { min-height: 0; }
+            .home-indicator { width: 40cqw; height: 1cqw; bottom: 2cqw; background: #bdbdbd; }
+            #toast { max-width: 92%; overflow: hidden; text-overflow: ellipsis; }
+        }
+        @media (min-width: 460px) {
+            .local-demo #app {
+                height: 920px;
+                border-radius: 26px;
+                box-shadow: 0 15px 48px #26385220;
+            }
+        }
+        @media (max-width: 459px) {
+            .local-demo #app { max-width: none; height: 100dvh !important; }
+        }
+        .local-demo #app {
+            .scroll-content { background: #f6f6f6 !important; padding-bottom: 21cqw; white-space: nowrap; }
+            .scroll-content > header { display: none; }
+            .scroll-content > section { margin: 0 2.2cqw 2.1cqw; border-radius: 2.2cqw; box-shadow: none; }
+            .account { padding: 1.5cqw 1.4cqw 2cqw; }
+            .account > :first-child { min-width: 0; gap: 3.3cqw; }
+            .account > :first-child > :first-child { width: 13.3cqw; height: 13.3cqw; border: 0; }
+            .account .flex-col { min-width: 0; }
+            #my-nickname { text-overflow: ellipsis; overflow: hidden; font-size: 4.4cqw; }
+            #my-nickname + svg { flex: none; }
+            #my-yuli { font-size: 2.8cqw; }
+            .account > :last-child { flex: none; gap: 3.6cqw; margin-left: 1.5cqw; }
+            .account button svg { width: 5.7cqw; height: 5.7cqw; }
+            .account button span { font-size: 2.8cqw; }
+
+            .vip-banner {
+                height: 17.3cqw;
+                padding: 0 4cqw;
+                background: linear-gradient(#f9e5eb 12%, transparent 55%),
+                    repeating-linear-gradient(45deg, #fff5 0 1cqw, transparent 1cqw 4cqw),
+                    repeating-linear-gradient(-45deg, #fff5 0 1cqw, transparent 1cqw 4cqw), #f2cddd;
+            }
+            .vip-banner > :first-child { min-width: 0; width: 64%; }
+            .vip-banner > :first-child > :last-child { gap: 1.2cqw; margin-top: .4cqw; }
+            .vip-banner > :last-child { width: 36%; height: 100%; margin: 0; }
+            .vip-banner img { width: 100%; height: 100%; object-fit: cover; mask-image: linear-gradient(90deg, transparent, black 16%); }
+            #my-vip-title { font-size: 4.8cqw; -webkit-text-stroke: .14cqw; }
+            #my-vip-desc { font-size: 3.25cqw; overflow: hidden; text-overflow: ellipsis; }
+            #my-vip-desc + span { font-size: 2.8cqw; padding: .25cqw 1.8cqw; }
+            .grid-cols-4 { padding: 3.4cqw 0 3.1cqw; }
+            .grid-cols-4 [id] { font-size: 5.3cqw; }
+            .grid-cols-4 [id] + div { font-size: 3.35cqw; color: #222; margin-top: 1cqw; }
+
+            .trades, .recycle { padding: 3.4cqw 3.3cqw 2.5cqw; }
+            .items-baseline { gap: 1.4cqw; margin-bottom: 3.5cqw; }
+            h2 { font-size: 4.35cqw; line-height: 1.3; }
+            h2 + span { font-size: 3.2cqw; }
+            .grid-cols-5 { gap: 0; }
+            .grid-cols-5 > div > span { font-size: 3.25cqw; margin-top: 1.8cqw; color: #222; }
+            .trades .grid-cols-5 { margin: 0 -3.3cqw 3.4cqw; }
+            .trades .relative, .trades .relative svg { width: 7.7cqw; height: 7.7cqw; }
+            .trades .relative span { font-size: 3cqw; }
+            .trades .relative [id] { font-size: 2.65cqw; font-weight: 500; right: -.8cqw; }
+            .work { background: #f7f7f7; padding: 2.3cqw 3.3cqw 2.8cqw; margin: 0 -.45cqw; border-radius: 1cqw; }
+            .work > :first-child { margin-bottom: 3.1cqw; }
+            .work > :first-child > div { font-weight: 700; font-size: 3.55cqw; color: #468add; }
+            .tasks { display: grid; grid-template-columns: 36% 25% 39%; border: 0; padding-bottom: 0; }
+            .tasks > .pressable > :first-child, .tasks > :last-child > div { font-size: 3.25cqw; }
+            .tasks > .pressable > :nth-child(2) { font-size: 4.5cqw; margin: .9cqw 0; }
+            .tasks > .pressable > :last-child { font-size: 3.05cqw; }
+            .tasks > :last-child { gap: 4.6cqw; padding-left: 8cqw; }
+            .tasks svg { width: 5cqw; height: 5cqw; }
+            .work > :last-child { font-size: 3.2cqw; padding-top: 5cqw; }
+            .work .italic { flex: none; color: #57ace9; }
+
+            .recycle .items-baseline { margin-bottom: 1.8cqw; }
+            #my-recycle-grid { grid-template-columns: 54% 36%; justify-content: space-between; gap: 0; }
+            #my-recycle-grid > div { min-width: 0; gap: 1.7cqw; }
+            #my-recycle-grid .relative { width: 11cqw; height: 11cqw; border: 0; }
+            #my-recycle-grid .relative span { display: none; }
+            #my-recycle-grid .truncate { font-size: 3.6cqw; }
+            #my-recycle-grid .truncate + div { font-size: 2.8cqw; margin: 0; }
+            #my-recycle-grid .truncate + div span { font-size: 3.8cqw; }
+            .services { padding: 3.3cqw 1cqw 1.5cqw; }
+            .services .rounded-full.flex { width: 7.8cqw; height: 7.8cqw; box-shadow: none; }
+            .services > :last-child { margin-top: 1cqw; }
+            .grid-cols-3 { display: flex; gap: 1.2cqw; overflow-x: auto; scrollbar-width: none; }
+            .grid-cols-3 > div { flex: none; width: 33cqw; padding: 2.6cqw; }
+            .grid-cols-3 > :first-child { width: 39cqw; }
+            .grid-cols-3 .font-bold:not(#my-coins) { font-size: 3.65cqw; }
+            #my-coins { background: #eda969; font-size: 2.8cqw; }
+            .bottom-nav { height: 19cqw; padding: 0 2cqw 2.4cqw; border: 0; }
+            .nav-item svg { width: 7.3cqw; height: 7.3cqw; }
+            .nav-item > span { font-size: 2.8cqw; }
+            .sell-btn-wrap, .sell-btn { width: 18cqw; height: 18cqw; flex: none; }
+            .sell-btn { background: #ffea4f; box-shadow: none; }
+            .sell-btn .font-black { font-size: 8cqw; }
+        }
+
+    </style>
+<script src="real-sellers.js"></script>
+</head>
+<body>
+
+<div class="phone-frame" id="app">
+    <!-- 可滚动内容区 -->
+    <div class="scroll-content top-bg">
+        
+        <!-- 2. 顶部状态栏 -->
+        <header class="flex items-center justify-between px-5 pt-3 pb-2 text-[14px] font-semibold text-[#111]">
+            <div id="my-time" class="tracking-tight">09:16</div>
+            <div class="flex items-center gap-1.5">
+                <!-- 闹钟图标 -->
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/>
+                </svg>
+                <!-- 静音图标 -->
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+                    <line x1="2" y1="2" x2="22" y2="22"/>
+                </svg>
+                <!-- 网速 -->
+                <div class="text-[9px] leading-[1.05] text-center font-medium mr-0.5">
+                    <div id="my-speed">102</div>
+                    <div id="my-speed-unit">KB/s</div>
+                </div>
+                <!-- 5G 信号 -->
+                <div class="flex items-end gap-[1.5px] h-3">
+                    <span id="my-nettype" class="text-[8px] font-bold leading-none self-start -mt-0.5 mr-0.5">5G</span>
+                    <div class="w-[2.5px] h-1 bg-[#111] rounded-sm"></div>
+                    <div class="w-[2.5px] h-1.5 bg-[#111] rounded-sm"></div>
+                    <div class="w-[2.5px] h-2 bg-[#111] rounded-sm"></div>
+                    <div class="w-[2.5px] h-2.5 bg-[#111] rounded-sm"></div>
+                </div>
+                <!-- Wi-Fi -->
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M12 18c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-4.9-2.3l1.4 1.4C9.4 16.4 10.6 16 12 16s2.6.4 3.5 1.1l1.4-1.4C15.6 14.6 13.9 14 12 14s-3.6.6-4.9 1.7zm-2.8-2.8l1.4 1.4C7.3 13 9.5 12 12 12s4.7 1 6.3 2.3l1.4-1.4C17.7 11.1 15 10 12 10s-5.7 1.1-7.7 2.9zM1.5 10.1l1.4 1.4C5.3 9.3 8.5 8 12 8s6.7 1.3 9.1 3.5l1.4-1.4C19.7 7.5 16 6 12 6s-7.7 1.5-10.5 4.1z"/>
+                </svg>
+                <!-- 电量 88 -->
+                <div class="flex items-center">
+                    <div id="my-battery" class="w-6 h-3.5 bg-[#111] rounded-[3px] flex items-center justify-center text-white text-[9px] font-bold">88</div>
+                    <div class="w-[2px] h-1.5 bg-[#111] rounded-r-sm ml-[1px]"></div>
+                </div>
+            </div>
+        </header>
+
+        <!-- 3. 用户信息栏 -->
+        <section class="account flex items-center justify-between px-4 py-3">
+            <div class="flex items-center gap-3 pressable" data-msg="查看个人主页：是小帆鸭">
+                <!-- 默认头像（平台默认灰底人像；有真实卖家头像时覆盖） -->
+                <div class="w-14 h-14 rounded-full overflow-hidden border-2 border-white shadow-sm flex-shrink-0 bg-[#e5e7eb]">
+                    <img id="my-avatar-img" src="../evidence/avatars/default-avatar.png" alt="头像" class="w-full h-full object-cover" referrerpolicy="no-referrer">
+                </div>
+                <div class="flex flex-col">
+                    <div class="flex items-center gap-0.5 text-[18px] font-bold text-[#111] leading-tight">
+                        <span id="my-nickname">是小帆鸭</span>
+                        <svg class="w-4 h-4 text-[#333]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+                    </div>
+                    <div class="mt-1 inline-flex items-center bg-[#e9e9e9] text-[#444] text-[11px] font-medium px-2 py-0.5 rounded-full w-fit">
+                        <span id="my-yuli">鱼力值 679</span>
+                    </div>
+                </div>
+            </div>
+            <!-- 右侧三个竖排图标按钮 -->
+            <div class="flex items-center gap-3.5 text-[#111]">
+                <button class="flex flex-col items-center gap-1 pressable" data-msg="进入主页装扮">
+                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M20.38 3.46L16 2a4 4 0 01-8 0L3.62 3.46a2 2 0 00-1.34 2.23l.58 3.47a1 1 0 00.99.84H6v10c0 1.1.9 2 2 2h8a2 2 0 002-2V10h2.15a1 1 0 00.99-.84l.58-3.47a2 2 0 00-1.34-2.23z"/>
+                    </svg>
+                    <span class="text-[11px]">装扮</span>
+                </button>
+                <button class="flex flex-col items-center gap-1 pressable" data-msg="联系官方客服">
+                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 18v-6a9 9 0 0118 0v6"/>
+                        <path d="M21 19a2 2 0 01-2 2h-1a2 2 0 01-2-2v-3a2 2 0 012-2h3zM3 19a2 2 0 002 2h1a2 2 0 002-2v-3a2 2 0 00-2-2H3z"/>
+                        <path d="M9 17c1 .7 2 1 3 1s2-.3 3-1"/>
+                    </svg>
+                    <span class="text-[11px]">官方客服</span>
+                </button>
+                <button class="flex flex-col items-center gap-1 pressable" data-msg="打开设置">
+                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12.22 2h-.44a2 2 0 00-2 2v.18a2 2 0 01-1 1.73l-.43.25a2 2 0 01-2 0l-.15-.08a2 2 0 00-2.73.73l-.22.38a2 2 0 00.73 2.73l.15.1a2 2 0 011 1.72v.51a2 2 0 01-1 1.74l-.15.09a2 2 0 00-.73 2.73l.22.38a2 2 0 002.73.73l.15-.08a2 2 0 012 0l.43.25a2 2 0 011 1.73V20a2 2 0 002 2h.44a2 2 0 002-2v-.18a2 2 0 011-1.73l.43-.25a2 2 0 012 0l.15.08a2 2 0 002.73-.73l.22-.39a2 2 0 00-.73-2.73l-.15-.08a2 2 0 01-1-1.74v-.5a2 2 0 011-1.74l.15-.09a2 2 0 00.73-2.73l-.22-.38a2 2 0 00-2.73-.73l-.15.08a2 2 0 01-2 0l-.43-.25a2 2 0 01-1-1.73V4a2 2 0 00-2-2z"/>
+                        <circle cx="12" cy="12" r="3"/>
+                    </svg>
+                    <span class="text-[11px]">设置</span>
+                </button>
+            </div>
+        </section>
+
+        <!-- 4. 闲鱼会员与数据卡片 -->
+        <section class="mx-3 mb-3 rounded-2xl bg-white overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+            <!-- 粉色格子纹渐变横幅 -->
+            <div class="vip-banner px-4 py-3 flex items-center justify-between pressable" data-msg="闲鱼会员 X8：小满皮肤限量上新">
+                <div class="z-10">
+                    <div class="flex items-center gap-1.5">
+                        <span id="my-vip-title" class="text-[17px] font-black italic tracking-tight text-[#1a1a1a]">闲鱼会员X8</span>
+                        <!-- 小蝴蝶结装饰 SVG -->
+                        <svg class="w-5 h-3.5 text-[#333]" viewBox="0 0 32 20" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M16 10 C10 2, 2 4, 4 10 C6 16, 12 12, 16 10 Z"/>
+                            <path d="M16 10 C22 2, 30 4, 28 10 C26 16, 20 12, 16 10 Z"/>
+                            <circle cx="16" cy="10" r="2" fill="#333"/>
+                        </svg>
+                    </div>
+                    <div class="flex items-center gap-2 mt-1.5">
+                        <span id="my-vip-desc" class="text-[12px] text-[#333] font-medium">恰好是小满皮肤限量上新</span>
+                        <span class="bg-[#1a1a1a] text-white text-[11px] font-medium px-2.5 py-0.5 rounded-full">去查看</span>
+                    </div>
+                </div>
+                <!-- 右侧可爱卡通人物与小兔 SVG 插画 -->
+                <div class="w-24 h-14 flex items-end justify-end relative z-10 -mr-1 -mb-3">
+                    <svg viewBox="0 0 120 75" class="w-full h-full">
+                        <!-- 左侧趴着的粉色小兔 -->
+                        <g transform="translate(4, 18)">
+                            <ellipse cx="22" cy="22" rx="14" ry="10" fill="#f48fb1" opacity="0.9"/>
+                            <ellipse cx="14" cy="14" rx="5" ry="10" transform="rotate(-35 14 14)" fill="#f48fb1"/>
+                            <ellipse cx="28" cy="14" rx="5" ry="10" transform="rotate(35 28 14)" fill="#f48fb1"/>
+                            <circle cx="19" cy="21" r="1.5" fill="#4a154b"/>
+                            <circle cx="25" cy="21" r="1.5" fill="#4a154b"/>
+                            <path d="M21 24 Q22 25.5 23 24" stroke="#4a154b" fill="none" stroke-width="1"/>
+                        </g>
+                        <!-- 右侧黑发可爱娃娃 -->
+                        <g transform="translate(48, 4)">
+                            <!-- 头发 -->
+                            <circle cx="34" cy="30" r="23" fill="#1a1a1a"/>
+                            <path d="M12 28 C10 48, 18 58, 26 60 L42 60 C50 58, 58 48, 56 28 Z" fill="#1a1a1a"/>
+                            <!-- 粉色蝴蝶结发饰 -->
+                            <path d="M18 14 C12 8, 8 18, 16 20 Z" fill="#f48fb1"/>
+                            <path d="M50 14 C56 8, 60 18, 52 20 Z" fill="#f48fb1"/>
+                            <!-- 脸 -->
+                            <ellipse cx="34" cy="33" rx="16" ry="14" fill="#fde2d2"/>
+                            <!-- 大眼睛 -->
+                            <circle cx="27" cy="34" r="5" fill="#1a1a1a"/>
+                            <circle cx="28.5" cy="32.5" r="1.8" fill="#fff"/>
+                            <circle cx="41" cy="34" r="5" fill="#1a1a1a"/>
+                            <circle cx="42.5" cy="32.5" r="1.8" fill="#fff"/>
+                            <!-- 腮红 -->
+                            <ellipse cx="22" cy="40" rx="3" ry="1.8" fill="#fda4af" opacity="0.7"/>
+                            <ellipse cx="46" cy="40" rx="3" ry="1.8" fill="#fda4af" opacity="0.7"/>
+                            <!-- 身体 -->
+                            <path d="M24 48 L44 48 L47 68 L21 68 Z" fill="#fce7f3"/>
+                            <path d="M24 50 L34 57 L44 50" stroke="#1a1a1a" stroke-width="1.5" fill="none"/>
+                        </g>
+                        <!-- 闪光星星 -->
+                        <path d="M110 45 L112 50 L117 52 L112 54 L110 59 L108 54 L103 52 L108 50 Z" fill="#ffffff"/>
+                    </svg>
+                </div>
+            </div>
+
+            <!-- 4 列统计数据 -->
+            <div class="grid grid-cols-4 py-4 px-2 text-center">
+                <div class="pressable" data-msg="我的收藏：12 件宝贝">
+                    <div id="my-stat-fav" class="text-[20px] font-bold text-[#111] leading-tight">12</div>
+                    <div class="text-[12px] text-[#555] mt-1">我的收藏</div>
+                </div>
+                <div class="pressable" data-msg="历史浏览：41 条记录">
+                    <div id="my-stat-history" class="text-[20px] font-bold text-[#111] leading-tight">41</div>
+                    <div class="text-[12px] text-[#555] mt-1">历史浏览</div>
+                </div>
+                <div class="pressable" data-msg="我的关注：8 位卖家">
+                    <div id="my-stat-follow" class="text-[20px] font-bold text-[#111] leading-tight">8</div>
+                    <div class="text-[12px] text-[#555] mt-1">我的关注</div>
+                </div>
+                <div class="pressable" data-msg="红包卡券：暂无可用">
+                    <div id="my-stat-coupon" class="text-[20px] font-bold text-[#111] leading-tight">0</div>
+                    <div class="text-[12px] text-[#555] mt-1">红包卡券</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 5. 我的交易卡片 -->
+        <section class="trades mx-3 mb-3 p-4 rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+            <div class="flex items-baseline gap-2 mb-4">
+                <h2 class="text-[16px] font-bold text-[#111]">我的交易</h2>
+                <span id="my-earned" class="text-[12px] text-[#999]">在闲鱼赚了636.90元</span>
+            </div>
+
+            <!-- 5 个等宽线性图标入口 -->
+            <div class="grid grid-cols-5 text-center mb-4">
+                <!-- 我发布的 (1) -->
+                <div class="flex flex-col items-center pressable" data-msg="我发布的 (1)">
+                    <div class="relative w-7 h-7 flex items-center justify-center">
+                        <svg class="w-6 h-6 text-[#1a1a1a]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M6 2L3 6v14a2 2 0 002 2h14a2 2 0 002-2V6l-3-4z"/>
+                            <path d="M16 10a4 4 0 01-8 0"/>
+                        </svg>
+                        <span id="my-badge-pub" class="absolute -bottom-0.5 -right-1 bg-white text-[#111] text-[10px] font-bold px-0.5 leading-none">1</span>
+                    </div>
+                    <span class="text-[12px] text-[#333] mt-1.5">我发布的</span>
+                </div>
+                <!-- 我估价的 (估) -->
+                <div class="flex flex-col items-center pressable" data-msg="我估价的">
+                    <div class="relative w-7 h-7 flex items-center justify-center">
+                        <svg class="w-6 h-6 text-[#1a1a1a]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H21"/>
+                            <path d="M3 12a9 9 0 019-9m-9 9a9 9 0 009 9"/>
+                        </svg>
+                        <span class="absolute text-[10px] font-bold text-[#111]">估</span>
+                    </div>
+                    <span class="text-[12px] text-[#333] mt-1.5">我估价的</span>
+                </div>
+                <!-- 我卖出的 (¥ / 13) -->
+                <div class="flex flex-col items-center pressable" data-msg="我卖出的 (13)">
+                    <div class="relative w-7 h-7 flex items-center justify-center">
+                        <svg class="w-6 h-6 text-[#1a1a1a]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="9"/>
+                            <path d="M9 8l3 4 3-4M12 12v5M9.5 13h5M9.5 15.5h5"/>
+                        </svg>
+                        <span id="my-badge-sold" class="absolute -bottom-0.5 -right-2 bg-white text-[#111] text-[10px] font-bold px-0.5 leading-none">13</span>
+                    </div>
+                    <span class="text-[12px] text-[#333] mt-1.5">我卖出的</span>
+                </div>
+                <!-- 我买到的 (8) -->
+                <div class="flex flex-col items-center pressable" data-msg="我买到的 (8)">
+                    <div class="relative w-7 h-7 flex items-center justify-center">
+                        <svg class="w-6 h-6 text-[#1a1a1a]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/>
+                            <line x1="8" y1="9" x2="14" y2="9"/>
+                            <line x1="8" y1="13" x2="12" y2="13"/>
+                        </svg>
+                        <span id="my-badge-bought" class="absolute -bottom-0.5 -right-1 bg-white text-[#111] text-[10px] font-bold px-0.5 leading-none">8</span>
+                    </div>
+                    <span class="text-[12px] text-[#333] mt-1.5">我买到的</span>
+                </div>
+                <!-- 我可卖的 (淘) -->
+                <div class="flex flex-col items-center pressable" data-msg="我可卖的（淘宝一键转卖）">
+                    <div class="relative w-7 h-7 flex items-center justify-center">
+                        <svg class="w-6 h-6 text-[#1a1a1a]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="9"/>
+                        </svg>
+                        <span class="absolute text-[11px] font-bold text-[#111]">淘</span>
+                    </div>
+                    <span class="text-[12px] text-[#333] mt-1.5">我可卖的</span>
+                </div>
+            </div>
+
+            <!-- 嵌套浅灰蓝色圆角子卡片：鱼小铺 · L2 -->
+            <div class="work bg-[#f7f8fa] rounded-xl p-3">
+                <!-- 头部 -->
+                <div class="flex items-center justify-between mb-3">
+                    <div class="flex items-center gap-1.5 text-[14px] font-bold text-[#2f6df6]">
+                        <span id="my-shop-level">鱼小铺 · L2</span>
+                    </div>
+                    <div class="flex items-center text-[12px] font-medium text-[#2f6df6] pressable" data-msg="进入鱼小铺工作台">
+                        <span>工作台</span>
+                        <svg class="w-3.5 h-3.5 ml-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+                    </div>
+                </div>
+
+                <!-- 中间三栏 -->
+                <div class="tasks flex items-center justify-between pb-3 border-b border-[#eceef2]">
+                    <!-- 我的待办 -->
+                    <div class="flex-1 pressable" data-msg="查看所有待办事项">
+                        <div class="text-[12px] text-[#333]">我的待办</div>
+                        <div class="text-[20px] font-bold text-[#111] my-0.5 leading-tight">0</div>
+                        <div class="text-[11px] text-[#999]">查看所有待办</div>
+                    </div>
+                    <!-- 曝光任务 -->
+                    <div class="flex-1 pressable" data-msg="有 9 个曝光任务待完成">
+                        <div class="text-[12px] text-[#333]">曝光任务</div>
+                        <div id="my-exposure-tasks" class="text-[20px] font-bold text-[#ff4d4f] my-0.5 leading-tight">9</div>
+                        <div class="text-[11px] text-[#999]">做任务加曝光</div>
+                    </div>
+                    <!-- 右侧竖向入口 -->
+                    <div class="flex flex-col gap-2.5 pl-4 border-l border-[#e5e7eb] flex-shrink-0">
+                        <div class="flex items-center gap-1.5 text-[12px] text-[#222] font-medium pressable" data-msg="打开曝光推广">
+                            <svg class="w-4 h-4 text-[#111]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="4" width="18" height="16" rx="3"/>
+                                <path d="M7 14l3-3 3 2 4-4"/>
+                            </svg>
+                            <span>曝光推广</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 text-[12px] text-[#222] font-medium pressable" data-msg="打开营销工具">
+                            <svg class="w-4 h-4 text-[#111]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="7" width="18" height="13" rx="2"/>
+                                <path d="M8 7V5a2 2 0 012-2h4a2 2 0 012 2v2"/>
+                                <circle cx="12" cy="13.5" r="1"/>
+                            </svg>
+                            <span>营销工具</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 底部提示条 -->
+                <div class="flex items-center justify-between pt-2.5 text-[12px] pressable" data-msg="查看小铺数据领取 +10 曝光">
+                    <div class="flex items-center gap-1.5 truncate">
+                        <span class="font-bold italic text-[#2f6df6]">加曝光</span>
+                        <span class="text-[#333] truncate">每天查看「小铺数据」可+10曝光</span>
+                    </div>
+                    <svg class="w-3.5 h-3.5 text-[#666] flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+                </div>
+            </div>
+        </section>
+
+        <!-- 6. 闲鱼回收卡片 -->
+        <section class="recycle mx-3 mb-3 p-4 rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+            <div class="flex items-baseline gap-2 mb-3">
+                <h2 class="text-[16px] font-bold text-[#111]">闲鱼回收</h2>
+                <span class="text-[12px] text-[#999]">免费上门质检，竞拍价更高</span>
+            </div>
+
+            <div id="my-recycle-grid" class="grid grid-cols-2 gap-3"></div>
+        </section>
+
+        <!-- 7. 快捷工具栏卡片 -->
+        <section class="services mx-3 mb-3 pt-4 pb-2.5 px-2 rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+            <div class="grid grid-cols-5 text-center">
+                <!-- 超强擦亮 -->
+                <div class="flex flex-col items-center pressable" data-msg="超强擦亮：提升宝贝曝光">
+                    <div class="w-10 h-10 rounded-full bg-[#ffd54f] flex items-center justify-center shadow-sm">
+                        <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l7.1-1.01L12 2z"/>
+                        </svg>
+                    </div>
+                    <span class="text-[11px] text-[#333] mt-1.5 whitespace-nowrap">超强擦亮</span>
+                </div>
+                <!-- 托管无忧卖 -->
+                <div class="flex flex-col items-center pressable" data-msg="托管无忧卖：专业帮卖">
+                    <div class="w-10 h-10 rounded-full bg-[#ef5350] flex items-center justify-center shadow-sm">
+                        <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 2C9.5 6 8 9.5 8 13l-2 2v3l4-1 2 2 2-2 4 1v-3l-2-2c0-3.5-1.5-7-4-11zm0 9a1.5 1.5 0 110-3 1.5 1.5 0 010 3z"/>
+                        </svg>
+                    </div>
+                    <span class="text-[11px] text-[#333] mt-1.5 whitespace-nowrap">托管无忧卖</span>
+                </div>
+                <!-- 闲鱼小法庭 -->
+                <div class="flex flex-col items-center pressable" data-msg="闲鱼小法庭：参与评审">
+                    <div class="w-10 h-10 rounded-full bg-[#f59e0b] flex items-center justify-center shadow-sm">
+                        <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M13 3l8 8-2 2-8-8 2-2zm-3 3l8 8-2 2-8-8 2-2zm-1 5l-6 6 2 2 6-6-2-2zM3 21h10v-2H3v2z"/>
+                        </svg>
+                    </div>
+                    <span class="text-[11px] text-[#333] mt-1.5 whitespace-nowrap">闲鱼小法庭</span>
+                </div>
+                <!-- 借钱 -->
+                <div class="flex flex-col items-center pressable" data-msg="借钱：查看可用额度">
+                    <div class="w-10 h-10 rounded-full bg-[#4caf50] flex items-center justify-center shadow-sm text-white text-[16px] font-bold">
+                        借
+                    </div>
+                    <span class="text-[11px] text-[#333] mt-1.5 whitespace-nowrap">借钱</span>
+                </div>
+                <!-- 闲鱼公约 -->
+                <div class="flex flex-col items-center pressable" data-msg="闲鱼公约：共建友善社区">
+                    <div class="w-10 h-10 rounded-full bg-[#42a5f5] flex items-center justify-center shadow-sm">
+                        <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="5" y="4" width="14" height="16" rx="3"/>
+                            <path d="M9 10h6M9 14h4"/>
+                        </svg>
+                    </div>
+                    <span class="text-[11px] text-[#333] mt-1.5 whitespace-nowrap">闲鱼公约</span>
+                </div>
+            </div>
+            <!-- 3 个分页指示点 -->
+            <div class="flex items-center justify-center gap-1 mt-3">
+                <div class="w-3 h-[3px] rounded-full bg-[#333]"></div>
+                <div class="w-[4px] h-[3px] rounded-full bg-[#d1d5db]"></div>
+                <div class="w-[4px] h-[3px] rounded-full bg-[#d1d5db]"></div>
+            </div>
+        </section>
+
+        <!-- 8. 底部彩色功能入口行（3 张并排圆角卡片） -->
+        <section class="mx-3 mb-4 grid grid-cols-3 gap-2">
+            <!-- 淡黄底：闲鱼币 -->
+            <div class="rounded-xl p-2.5 bg-gradient-to-br from-[#fef3c7] to-[#fde68a] pressable" data-msg="闲鱼币：当前拥有 1045 币">
+                <div class="flex items-center justify-between">
+                    <span class="text-[13px] font-bold text-[#1a1a1a]">闲鱼币</span>
+                    <span id="my-coins" class="inline-flex items-center bg-[#f59e0b]/80 text-white text-[9px] font-bold px-1.5 py-0.5 rounded-full">1045&gt;</span>
+                </div>
+                <div class="text-[11px] text-[#6b4f1d] mt-1 truncate">0.01元兑IP好物</div>
+            </div>
+            <!-- 淡绿底：神奇鱼塘 -->
+            <div class="rounded-xl p-2.5 bg-gradient-to-br from-[#dcfce7] to-[#bbf7d0] pressable" data-msg="神奇鱼塘：互动换好礼">
+                <div class="text-[13px] font-bold text-[#1a1a1a]">神奇鱼塘</div>
+                <div class="text-[11px] text-[#166534] mt-1 truncate">换好礼</div>
+            </div>
+            <!-- 淡紫底：闲鱼游戏 -->
+            <div class="rounded-xl p-2.5 bg-gradient-to-br from-[#f3e8ff] to-[#e9d5ff] pressable" data-msg="闲鱼游戏：兑 10 元现金">
+                <div class="text-[13px] font-bold text-[#1a1a1a]">闲鱼游戏</div>
+                <div class="text-[11px] text-[#581c87] mt-1 truncate">兑10元现金</div>
+            </div>
+        </section>
+    </div>
+
+    <!-- 9. 底部固定导航栏 -->
+    <nav class="bottom-nav">
+        <!-- 闲鱼 -->
+        <button class="nav-item flex flex-col items-center gap-0.5 w-14 text-[#333] pressable" data-tab="home" data-msg="切换到：闲鱼首页">
+            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1H4a1 1 0 01-1-1v-9.5z"/>
+                <line x1="12" y1="12" x2="12" y2="16"/>
+            </svg>
+            <span class="text-[10px]">闲鱼</span>
+        </button>
+
+        <!-- 同城 -->
+        <button class="nav-item flex flex-col items-center gap-0.5 w-14 text-[#333] pressable" data-tab="local" data-msg="切换到：同城">
+            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0118 0z"/>
+                <circle cx="12" cy="10" r="3"/>
+            </svg>
+            <span class="text-[10px]">同城</span>
+        </button>
+
+        <!-- 中间突出大黄色圆形按钮：卖闲置 -->
+        <div class="sell-btn-wrap pressable" data-msg="发布闲置宝贝">
+            <div class="sell-btn">
+                <div class="flex items-center justify-center leading-none">
+                    <span class="text-[26px] font-black -ml-0.5">卖</span>
+                    <div class="flex flex-col text-[9px] font-bold leading-[1.05] ml-0.5">
+                        <span>闲</span>
+                        <span>置</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 消息 (红点角标 1) -->
+        <button class="nav-item relative flex flex-col items-center gap-0.5 w-14 text-[#333] pressable" data-tab="msg" data-msg="切换到：消息（1条未读）">
+            <div class="relative">
+                <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>
+                    <circle cx="9.5" cy="12" r="0.8" fill="currentColor"/>
+                    <circle cx="14.5" cy="12" r="0.8" fill="currentColor"/>
+                </svg>
+                <span id="my-msg-badge" class="absolute -top-1 -right-2 bg-[#ff4d4f] text-white text-[10px] font-bold min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center border border-white">1</span>
+            </div>
+            <span class="text-[10px]">消息</span>
+        </button>
+
+        <!-- 我的 (选中态黄色笑脸) -->
+        <button class="nav-item active flex flex-col items-center gap-0.5 w-14 text-[#111] font-bold pressable" data-tab="mine" data-msg="当前在：我的">
+            <svg class="w-6 h-6" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="10" fill="#ffe60f" stroke="#111" stroke-width="1.8"/>
+                <path d="M8.5 14c1 1.5 2.2 2.2 3.5 2.2s2.5-.7 3.5-2.2" fill="none" stroke="#111" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="text-[10px]">我的</span>
+        </button>
+    </nav>
+
+    <!-- 底部 Home 横条 -->
+    <div class="home-indicator"></div>
+
+    <!-- 自定义消息提示弹窗 (Toast) -->
+    <div id="toast">提示信息</div>
+</div>
+
+<script>
+    // 自定义 Toast 提示逻辑（不使用 alert）
+    const toastEl = document.getElementById('toast');
+    let toastTimer = null;
+
+    function showToast(message) {
+        if (!message) return;
+        toastEl.textContent = message;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+            toastEl.classList.remove('show');
+        }, 1600);
+    }
+
+    // 为所有带有 data-msg 属性的可点击元素绑定提示反馈
+    document.querySelectorAll('[data-msg]').forEach(el => {
+        el.addEventListener('click', (e) => {
+            e.stopPropagation();
+            showToast(el.getAttribute('data-msg'));
+        });
+    });
+
+    // 底部导航栏标签切换高亮
+    const navItems = document.querySelectorAll('.nav-item');
+    navItems.forEach(item => {
+        item.addEventListener('click', () => {
+            navItems.forEach(nav => {
+                nav.classList.remove('active', 'font-bold', 'text-[#111]');
+                nav.classList.add('text-[#333]');
+            });
+            item.classList.add('active', 'font-bold', 'text-[#111]');
+            item.classList.remove('text-[#333]');
+        });
+    });
+</script>
+
+
+<script>
+(function () {
+    function esc(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    const VIP_DESCS = ['恰好是小满皮肤限量上新', '芒种节气限定头像框上新', '小暑清凉皮肤限时领', '立夏主题装扮上新中'];
+    const GRAD_TOP = [
+        'linear-gradient(180deg, #f7f7f7 0%, #f5f5f5 100%)',
+        'linear-gradient(180deg, #fdf6ec 0%, #f5f5f5 60%)',
+        'linear-gradient(180deg, #f0f6ff 0%, #f5f5f5 60%)',
+        'linear-gradient(180deg, #f6f2fd 0%, #f5f5f5 60%)',
+        'linear-gradient(180deg, #eefaf3 0%, #f5f5f5 60%)'
+    ];
+
+    window.applyMyData = function (opts) {
+        opts = opts || {};
+        const pick = (k, d) => (opts[k] !== undefined && opts[k] !== null ? opts[k] : d);
+        document.getElementById('my-time').textContent = pick('time', '09:16');
+        document.getElementById('my-speed').textContent = pick('netSpeed', '102');
+        document.getElementById('my-speed-unit').textContent = pick('netUnit', 'KB/s');
+        document.getElementById('my-nettype').textContent = pick('netType', '5G');
+        document.getElementById('my-battery').textContent = pick('battery', '88');
+
+        const myAvatarEl = document.getElementById('my-avatar-img');
+        const myDefaultAvatar = '../evidence/avatars/default-avatar.png';
+        myAvatarEl.onerror = function () { this.onerror = null; this.src = myDefaultAvatar; };
+        myAvatarEl.src = opts.avatar || myDefaultAvatar;
+        document.getElementById('my-nickname').textContent = pick('shopName', '是小帆鸭');
+        document.getElementById('my-yuli').textContent = '鱼力值 ' + pick('yuli', 679);
+        document.getElementById('my-vip-title').textContent = pick('vipTitle', '闲鱼会员X8');
+        document.getElementById('my-vip-desc').textContent = pick('vipDesc', VIP_DESCS[0]);
+
+        document.getElementById('my-stat-fav').textContent = pick('favCount', 12);
+        document.getElementById('my-stat-history').textContent = pick('historyCount', 41);
+        document.getElementById('my-stat-follow').textContent = pick('follows', 8);
+        document.getElementById('my-stat-coupon').textContent = pick('couponCount', 0);
+        document.getElementById('my-earned').textContent = '在闲鱼赚了' + pick('earned', '636.90') + '元';
+        document.getElementById('my-badge-pub').textContent = pick('pubCount', 4);
+        document.getElementById('my-badge-sold').textContent = pick('soldCount', 13);
+        document.getElementById('my-badge-bought').textContent = pick('boughtCount', 8);
+        document.getElementById('my-shop-level').textContent = pick('shopLevel', '鱼小铺 · L2');
+        document.getElementById('my-exposure-tasks').textContent = pick('exposureTasks', 9);
+        document.getElementById('my-coins').textContent = String(pick('coins', 1045)) + '>';
+
+        const badge = document.getElementById('my-msg-badge');
+        const unread = pick('unread', 1);
+        badge.textContent = unread;
+        badge.style.display = unread > 0 ? 'flex' : 'none';
+
+        document.querySelector('.top-bg').style.background = GRAD_TOP[(opts.themeIndex || 0) % GRAD_TOP.length];
+
+        const rItems = opts.recycleItems || [];
+        const rg = document.getElementById('my-recycle-grid');
+        rg.innerHTML = '';
+        rItems.slice(0, 2).forEach((it, idx) => {
+            const box = document.createElement('div');
+            box.className = 'flex items-center gap-2.5';
+            box.innerHTML = `
+                <div class="relative w-12 h-12 rounded-lg bg-[#f3f4f6] overflow-hidden flex-shrink-0 border border-[#eee]">
+                    <img src="${esc(it.img)}" class="w-full h-full object-cover" referrerpolicy="no-referrer">
+                    <span class="absolute bottom-0 left-0 right-0 bg-black/55 text-white text-[9px] text-center leading-tight py-[1px]">估过</span>
+                </div>
+                <div class="min-w-0 flex-1">
+                    <div class="text-[12.5px] font-medium text-[#111] truncate">${esc(idx === 0 ? it.shortTitle : '猜你想卖')}</div>
+                    <div class="text-[11px] text-[#999] mt-0.5">预估赚 <span class="text-[#ff5722] font-bold text-[12px]">¥${esc(it.estPrice || it.price)}</span></div>
+                </div>`;
+            rg.appendChild(box);
+        });
+    };
+
+    async function waitAssets() {
+        const imgs = Array.from(document.images).filter(im => im.getAttribute('src'));
+        const loadAll = Promise.all(imgs.map(img => {
+            if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+            return new Promise(res => { img.onload = res; img.onerror = res; });
+        }));
+        await Promise.race([loadAll, new Promise(r => setTimeout(r, 2000))]);
+        await new Promise(r => setTimeout(r, 500));
+    }
+
+    window.applyMyDataAndReady = async function (opts) {
+        window.applyMyData(opts || {});
+        const sc = document.querySelector('.scroll-content');
+        if (sc) sc.scrollTop = 0;
+        window.scrollTo(0, 0);
+        const t = document.getElementById('toast'); if (t) t.style.display = 'none';
+        await waitAssets();
+        return true;
+    };
+
+    window.composeEvidenceCanvas = async function (imageDataUrl, mime, quality) {
+        const img = new Image();
+        img.src = imageDataUrl;
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
+        const canvas = document.getElementById('evidence-canvas') || (() => {
+            const c = document.createElement('canvas');
+            c.id = 'evidence-canvas';
+            c.style.display = 'none';
+            document.body.appendChild(c);
+            return c;
+        })();
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        return canvas.toDataURL(mime || 'image/png', quality || 0.94);
+    };
+})();
+</script>
+
+
+<script>
+(function () {
+    const VIP_THEMES = [
+        { level: 3, title: '闲鱼会员X3', desc: '专享X3会员徽章与成长权益', c1: '#d8ebff', c2: '#b9d9ff' },
+        { level: 4, title: '闲鱼会员X4', desc: '专享X4会员等级加速与好礼', c1: '#cfe4ff', c2: '#a9ccff' },
+        { level: 5, title: '闲鱼会员X5', desc: '专享X5会员心动好物权益', c1: '#d6f3e6', c2: '#b4e8cf' },
+        { level: 6, title: '闲鱼会员X6', desc: '畅享X6会员专享装扮与礼遇', c1: '#e9dffb', c2: '#d5c2f6' },
+        { level: 7, title: '闲鱼会员X7', desc: '尊享X7会员高阶专属权益', c1: '#f5e6c8', c2: '#ebd19e' },
+        { level: 8, title: '闲鱼会员X8', desc: '恰好有闲鱼小皮皮专属礼遇', c1: '#f9d8e6', c2: '#f6c2d8' },
+        { level: 8, title: '闲鱼会员X8', desc: '尊享X8会员香槟金典藏礼遇', c1: '#f7e8c3', c2: '#edd08a' }
+    ];
+    const origMy = window.applyMyData;
+    const origMyReady = window.applyMyDataAndReady;
+    window.applyMyData = function (opts) {
+        origMy(opts);
+        opts = opts || {};
+        const vt = VIP_THEMES[(opts.vipThemeIndex != null ? opts.vipThemeIndex : 0) % VIP_THEMES.length];
+        const banner = document.querySelector('.vip-banner');
+        if (banner) {
+            banner.style.setProperty('--vip-c1', opts.vipColor1 || vt.c1);
+            banner.style.setProperty('--vip-c2', opts.vipColor2 || vt.c2);
+        }
+        document.getElementById('my-vip-title').textContent = opts.vipTitle || vt.title;
+        document.getElementById('my-vip-desc').textContent = opts.vipDesc || vt.desc;
+        if (opts.shopName) {
+            const n = String(opts.shopName).trim();
+            const el = document.getElementById('my-nickname');
+            el.textContent = n;
+            el.style.whiteSpace = 'nowrap';
+            el.style.overflow = 'hidden';
+            el.style.textOverflow = 'ellipsis';
+            el.style.maxWidth = '190px';
+        }
+    };
+    window.applyMyDataAndReady = async function (opts) {
+        if (origMyReady) return await origMyReady(opts);
+        window.applyMyData(opts);
+        await new Promise(r => setTimeout(r, 1200));
+    };
+})();
+</script>
+
+<script>
+(function () {
+    // 本地预览：接入真实卖家数据，不再注入 demo-bar。
+    const VIP_THEMES = [
+        { level: 3, title: '闲鱼会员X3', desc: '专享X3会员徽章与成长权益', c1: '#d8ebff', c2: '#b9d9ff' },
+        { level: 4, title: '闲鱼会员X4', desc: '专享X4会员等级加速与好礼', c1: '#cfe4ff', c2: '#a9ccff' },
+        { level: 5, title: '闲鱼会员X5', desc: '专享X5会员心动好物权益', c1: '#d6f3e6', c2: '#b4e8cf' },
+        { level: 6, title: '闲鱼会员X6', desc: '畅享X6会员专享装扮与礼遇', c1: '#e9dffb', c2: '#d5c2f6' },
+        { level: 7, title: '闲鱼会员X7', desc: '尊享X7会员高阶专属权益', c1: '#f5e6c8', c2: '#ebd19e' },
+        { level: 8, title: '闲鱼会员X8', desc: '恰好有闲鱼小皮皮专属礼遇', c1: '#f9d8e6', c2: '#f6c2d8' },
+        { level: 8, title: '闲鱼会员X8', desc: '尊享X8会员香槟金典藏礼遇', c1: '#f7e8c3', c2: '#edd08a' },
+    ];
+    function pickSeller() {
+        const arr = window.__REAL_SELLERS__ || [];
+        if (!arr.length) return null;
+        return arr[Math.floor(Math.random() * arr.length)];
+    }
+    function buildMyOpts(s) {
+        const idx = Math.floor(Math.random() * VIP_THEMES.length);
+        const vt = VIP_THEMES[idx];
+        const items = (s.items || []).slice(0, 2).map((it, i) => ({
+            img: it.img || it.url,
+            shortTitle: i === 0 ? (it.title || '').slice(0, 12) : '猜你想卖',
+            estPrice: 1 + Math.floor(Math.random() * 80),
+            price: it.price,
+        }));
+        return {
+            avatar: s.avatar, shopName: s.shopName,
+            time: String(7 + Math.floor(Math.random() * 16)).padStart(2, '0') + ':' + String(Math.floor(Math.random() * 60)).padStart(2, '0'),
+            netSpeed: String(28 + Math.floor(Math.random() * 950)), netUnit: 'KB/s', netType: '5G',
+            battery: 45 + Math.floor(Math.random() * 50),
+            yuli: 280 + Math.floor(Math.random() * 580),
+            vipThemeIndex: idx, vipTitle: vt.title, vipDesc: vt.desc,
+            favCount: 4 + Math.floor(Math.random() * 40), historyCount: 15 + Math.floor(Math.random() * 90),
+            follows: Number(String(s.following || 0).replace(/[^\d]/g, '')) || 0,
+            couponCount: Math.floor(Math.random() * 3),
+            earned: (Math.random() * 2000 + 50).toFixed(2),
+            pubCount: 1 + Math.floor(Math.random() * 10), soldCount: 1 + Math.floor(Math.random() * 20),
+            boughtCount: 1 + Math.floor(Math.random() * 15), shopLevel: s.shopLevel ? ('鱼小铺 · ' + s.shopLevel) : '个人闲置',
+            exposureTasks: 3 + Math.floor(Math.random() * 12), coins: 80 + Math.floor(Math.random() * 3000),
+            unread: Math.floor(Math.random() * 4), themeIndex: idx, recycleItems: items,
+        };
+    }
+    window.__buildMyOptsFromSeller = buildMyOpts;
+    window.addEventListener('DOMContentLoaded', () => {
+        const s = pickSeller();
+        if (!s) return;
+        window.applyMyData(buildMyOpts(s));
+    });
+})();
+</script>
+
+</body>
+</html>

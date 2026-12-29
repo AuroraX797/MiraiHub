@@ -15,6 +15,7 @@ import { NCheckbox, NInput, NModal, NSelect } from 'naive-ui'
 import { Btn, ErrorBlock, FormDrawer, FormField } from '@/components'
 import SmsCaptchaButton from '@/components/SmsCaptchaButton.vue'
 import AliyunCaptcha4Button from '@/components/AliyunCaptcha4Button.vue'
+import QwenClaimStepsModal from './QwenClaimStepsModal.vue'
 import { http } from '@/api/http'
 import { useToast } from '@/composables'
 import { copyText } from '@/composables/useCopy'
@@ -546,12 +547,34 @@ async function onChooseAccount(index: number): Promise<void> {
   }
 }
 
+// 千问办公手机号纯协议：登录后还有「阿里云授权 / 店铺认证 / 领会员」阶段，
+// 入库后用 Steps 弹窗把领取进度和提示展示出来，而不是直接关掉什么都不说。
+const qwClaimModalOpen = ref(false)
+const qwClaimAccountId = ref(0)
+const qwClaimAccountUid = ref('')
+const qwClaimAccountName = ref('')
+
+function onQwClaimFinished(): void {
+  emit('added')
+}
+
 function finishPhone(result: Record<string, unknown>): void {
   // 服务端把账号名放在 account.name 里；也兼容直接回 name 的实现。
   const account = (result.account || {}) as Record<string, unknown>
   const name = typeof account.name === 'string'
     ? account.name
     : (typeof result.name === 'string' ? result.name : '')
+  const accountId = Number(result.account_id ?? account.account_id ?? account.id ?? 0) || 0
+  if (storageOf(props.spec) === 'qwenwork' && accountId > 0) {
+    qwClaimAccountId.value = accountId
+    qwClaimAccountUid.value = String(result.uid ?? account.uid ?? '')
+    qwClaimAccountName.value = name
+    qwClaimModalOpen.value = true
+    close()
+    resetPhone()
+    emit('added')
+    return
+  }
   toast.success(name ? t('page.accounts.phoneAddedNamed', { name }) : t('page.accounts.phoneAdded'))
   close()
   resetPhone()
@@ -1335,6 +1358,14 @@ function submit(): void {
       </section>
     </template>
   </FormDrawer>
+
+  <QwenClaimStepsModal
+    v-model:show="qwClaimModalOpen"
+    :account-id="qwClaimAccountId"
+    :uid="qwClaimAccountUid"
+    :account-name="qwClaimAccountName"
+    @finished="onQwClaimFinished"
+  />
 </template>
 
 <style scoped>

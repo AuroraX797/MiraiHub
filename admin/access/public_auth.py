@@ -254,7 +254,7 @@ def _load_adapters() -> dict[str, _Adapter]:
 
 
 #: 公开入口支持（且免客户端）的平台顺序 = 展示顺序。
-_ADAPTER_NAMES = ("workbuddy", "loomy", "krowork", "qoder",
+_ADAPTER_NAMES = ("workbuddy", "qwenwork", "loomy", "krowork", "qoder",
                   "raccoon", "minimax", "marvis", "codar", "freecode",
                   "bohrium")
 

@@ -1,22 +1,17 @@
 """千问办公授权路由：`/api/qwenwork/auth/*`。
 
-## 三条链路，一条比一条稳
+## 链路（2026-12-29：浏览器登录接力已移除）
 
-| 链路 | 端点 | 现状（2026-12-23 实测） |
+| 链路 | 端点 | 说明 |
 |---|---|---|
-| 设备授权（官方页） | `start` + `poll` | 上游对任何 query 回 `400 INVALID_DEVICE_FLOW`，`start` 会带 `degraded` 标记告诉前端别当真 |
-| 手机号（服务端直连） | `phone/send` + `phone/verify` | 协议已按官网还原，但上游建事务要浏览器风控令牌 → 回 400 并把原话带出来 |
-| 手机号（浏览器接力） | `browser/start` + `browser/poll` | **当前唯一能走到凭证入库的路**：本机弹窗登录，网关自动抓凭证入库 |
-
-## 为什么不加第四个「claim」端点
-
-控制台的授权抽屉只认 `pending / done / failed / expired` 四态。所以拿到凭证就
-当场入库，`poll` 只回状态 —— 多一步会让这个平台接不进那张表。
+| 设备授权（免客户端） | `start` + `poll` | 生成链接由服务端轮询取票；凭证可续期 |
+| 授权链接 + 回调 | `oauth/start` + `oauth/callback` | 只生成链接，用户在任意设备登录后贴回调 |
+| 手机号纯协议 | `phone/send` + `phone/verify` | 纯 HTTP 发码/验码/登录，并走 OAuth 授权码 + PKCE 换 `refresh_token`；仅人机票据由本地无头组件取一次，可外部传入 `captcha_token` |
 
 ## 轮询为什么不阻塞事件循环
 
-设备轮询与手机号发码都是同步 HTTP（urllib），单次最长 30 秒，统一
-`asyncio.to_thread`；浏览器接力那边的 `status()` 只读内存快照，本身不阻塞。
+手机号发码/验码是同步 HTTP（urllib），统一 `asyncio.to_thread`；
+授权会话只读内存快照，本身不阻塞。
 """
 from __future__ import annotations
 
@@ -30,11 +25,9 @@ from sqlalchemy.orm import Session
 from admin.db import get_db
 from admin.platform.qwenwork.core import client
 from admin.platform.qwenwork.services import accounts as qwen_accounts
-from admin.platform.qwenwork.services import browser_login
 from admin.platform.qwenwork.services import client_auth
 from admin.platform.qwenwork.services import device
 from admin.platform.qwenwork.services import oauth_flow
-from admin.platform.qwenwork.services import phone_login
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.platform.qwenwork.auth_router")
@@ -129,10 +122,8 @@ def auth_cancel(body: AuthIdIn | None = None, auth_id: str = "",
 def auth_status(_: bool = Depends(require_admin)):
     """进行中的授权会话数（诊断用：排查「点了没反应」时先看这里）。"""
     return {"active": device.active_count(), "ttl": device.SESSION_TTL,
-            "browser_active": browser_login.active_count(),
-            "phone_active": phone_login.active_count(),
-            "browser": browser_login.available(),
-            "phone": phone_login.available(),
+            "phone_active": _phone_active_count(),
+            "phone": {"ok": True, "mode": "pure-http"},
             "client": client_auth_probe(),
             "oauth_flow": {"active": oauth_flow.active_count(),
                            "ttl": oauth_flow.SESSION_TTL}}
@@ -270,111 +261,101 @@ def oauth_status(auth_id: str = "", _: bool = Depends(require_admin)):
 
 
 # ---------------------------------------------------------------------------
-# ② 手机号（服务端直连）：协议齐备，上游当前挡在第 1 步
+# ② 手机号纯协议：发码 → 验码 → 网页会话 + OAuth refresh_token → 入库
 # ---------------------------------------------------------------------------
-class PhoneSendIn(BaseModel):
+_PHONE_SESSIONS: dict = {}
+import threading as _threading
+_PHONE_LOCK = _threading.Lock()
+
+
+def _phone_active_count() -> int:
+    with _PHONE_LOCK:
+        now = int(__import__("time").time())
+        for k in [k for k, v in _PHONE_SESSIONS.items() if v.expired()]:
+            _PHONE_SESSIONS.pop(k, None)
+        return len(_PHONE_SESSIONS)
+
+
+class PurePhoneSendIn(BaseModel):
     phone: str = ""
     country_code: str = "86"
     captcha_token: str = ""
 
 
-class PhoneVerifyIn(BaseModel):
+class PurePhoneVerifyIn(BaseModel):
     auth_id: str = ""
     code: str = ""
     phone: str = ""
 
 
 @router.post("/phone/send")
-async def phone_send(body: PhoneSendIn, _: bool = Depends(require_admin)):
-    """给手机号发验证码（会真的发短信 —— 只在用户点「发送」时调）。"""
+async def phone_send(body: PurePhoneSendIn, _: bool = Depends(require_admin)):
+    """纯协议发码：阿里云人机票据可外部传入；未传则纯协议无痕验证取票（不启动浏览器）。"""
+    from admin.platform.qwenwork.services import phone_protocol
+    from admin.platform.qwenwork.services import referral_phone
+
+    phone = str(body.phone or "").strip()
+    if len(phone) != 11 or not phone.isdigit() or not phone.startswith("1"):
+        raise HTTPException(400, detail="手机号要有 11 位且以 1 开头")
+    ticket = str(body.captcha_token or "").strip()
+    if not ticket:
+        try:
+            cap = await asyncio.to_thread(referral_phone.mint_captcha_token_and_abort, phone)
+            ticket = str((cap.get("body") or {}).get("token") or "")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, detail="未能获取人机验证票据：%s" % str(exc)[:160]) from exc
+    if not ticket:
+        raise HTTPException(400, detail="缺少阿里云人机验证票据 captcha_token")
+    sess = phone_protocol.PurePhoneSession(phone, body.country_code or "86")
+    await asyncio.to_thread(sess.warm_up)
     try:
-        payload = await asyncio.to_thread(
-            phone_login.begin, body.phone,
-            country_code=body.country_code, captcha_token=body.captcha_token)
-    except phone_login.PhoneLoginError as exc:
-        # 必须给真实 HTTP 错误码：前端只看 `response.ok` 决定是否显示「已发送」，
-        # 200 + ok:false 会被当成成功（2026-12-23 用户实测：提示已发送 + 有倒计时，
-        # 实际短信根本没发）。
-        raise HTTPException(status_code=400, detail=exc.message) from exc
-    return {"ok": True, **payload}
+        sc, payload = await asyncio.to_thread(sess.send_code, ticket)
+    except phone_protocol.PhoneProtocolError as exc:
+        raise HTTPException(400, detail=exc.message) from exc
+    if sc != 200:
+        raise HTTPException(400, detail=str(payload.get("msg") or payload.get("message") or ("HTTP %d" % sc)))
+    with _PHONE_LOCK:
+        _PHONE_SESSIONS[sess.auth_id] = sess
+    return {"ok": True, **sess.as_dict(), "retry_after": sess.retry_after}
 
 
 @router.post("/phone/verify")
-async def phone_verify(body: PhoneVerifyIn, _: bool = Depends(require_admin),
+async def phone_verify(body: PurePhoneVerifyIn, _: bool = Depends(require_admin),
                        db: Session = Depends(get_db)):
-    """提交验证码 → 换凭证 → 入库（无 RT，标不可续期）。"""
+    """提交验证码 → 网页会话 token + OAuth refresh_token → 入库并自动判断/领取会员。"""
+    from admin.platform.qwenwork.services import phone_protocol
+
+    key = str(body.auth_id or "")
+    with _PHONE_LOCK:
+        sess = _PHONE_SESSIONS.get(key)
+        if sess is not None and sess.expired():
+            _PHONE_SESSIONS.pop(key, None)
+            sess = None
+    if sess is None:
+        raise HTTPException(400, detail="登录会话不存在或已过期，请重新发码")
     try:
-        credentials = await asyncio.to_thread(phone_login.submit_code,
-                                              body.auth_id, body.code)
-    except phone_login.PhoneLoginError as exc:
-        raise HTTPException(status_code=400, detail=exc.message) from exc
+        credentials = await asyncio.to_thread(phone_protocol.phone_verify_and_oauth, sess, body.code)
+    except phone_protocol.PhoneProtocolError as exc:
+        raise HTTPException(400, detail=exc.message) from exc
     try:
-        result = await asyncio.to_thread(
-            qwen_accounts.import_record, db, credentials, allow_no_refresh=True)
+        result = await asyncio.to_thread(qwen_accounts.import_record, db, credentials)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "凭证未通过校验") from exc
+        raise HTTPException(400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
-        logger.exception("千问办公手机号登录入库失败")
-        raise HTTPException(
-            status_code=500, detail="入库失败：%s" % str(exc)[:160]) from exc
+        logger.exception("千问办公手机号纯协议入库失败")
+        raise HTTPException(500, detail="入库失败：%s" % str(exc)[:160]) from exc
+    with _PHONE_LOCK:
+        _PHONE_SESSIONS.pop(key, None)
     return {"ok": True, "account_id": result.get("account_id"),
             "uid": result.get("uid"), "name": result.get("name"),
-            "renewable": bool((credentials or {}).get("refresh_token"))}
+            "renewable": bool((credentials or {}).get("refresh_token")),
+            "claim": _claim_status_for(result.get("account_id"))}
 
 
-# ---------------------------------------------------------------------------
-# ③ 手机号（浏览器接力）：本机弹窗登录，网关抓凭证（当前唯一走得到底的路）
-# ---------------------------------------------------------------------------
-@router.post("/browser/start")
-def browser_start(_: bool = Depends(require_admin)):
-    """起一扇登录窗口（官方手机号登录页），用户在窗口里完成登录。"""
+def _claim_status_for(account_id) -> dict:
     try:
-        payload = browser_login.begin()
-    except browser_login.BrowserLoginError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # `auth_url` 与 `login_url` 同时给：抽屉按 `auth_url` 渲染「打开登录页」，
-    # 新前端按 `login_url` 取（两个名字都在，免得改前端）。
-    # `opened=True`：窗口是服务端起的（LocalBrowser），前端别再 window.open 一次。
-    return {"ok": True, **payload, "opened": True,
-            "auth_url": payload.get("login_url", ""),
-            "hint": "在弹出的窗口里用手机号 + 短信验证码登录，登录成功会自动入库"}
-
-
-@router.get("/browser/poll")
-async def browser_poll(auth_id: str = "", _: bool = Depends(require_admin),
-                       db: Session = Depends(get_db)):
-    """轮询接力状态；到了 done 就当场入库并关窗。"""
-    key = str(auth_id or "")
-    snapshot = browser_login.status(key)
-    if snapshot.get("status") != "done":
-        return snapshot
-
-    credentials = dict(snapshot.get("credentials") or {})
-    if not credentials:
-        return {"status": "done", "auth_id": key}
-    try:
-        result = await asyncio.to_thread(
-            qwen_accounts.import_record, db, credentials, allow_no_refresh=True)
-    except ValueError as exc:
-        browser_login.cancel(key)
-        return {"status": "failed", "auth_id": key,
-                "message": str(exc) or "凭证未通过校验"}
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("千问办公浏览器接力入库失败")
-        browser_login.cancel(key)
-        return {"status": "failed", "auth_id": key,
-                "message": "入库失败：%s" % str(exc)[:160]}
-
-    browser_login.consume(key)  # 入库完成即清凭证 + 收窗（幂等）
-    logger.info("千问办公浏览器接力入库成功 account=%s", result.get("account_id"))
-    return {"status": "done", "auth_id": key,
-            "account_id": result.get("account_id"),
-            "uid": result.get("uid"), "name": result.get("name"),
-            "renewable": bool((credentials or {}).get("refresh_token"))}
-
-
-@router.post("/browser/cancel")
-def browser_cancel(body: AuthIdIn | None = None, auth_id: str = "",
-                   _: bool = Depends(require_admin)):
-    key = str(auth_id or (body.auth_id if body else "") or "")
-    return {"ok": True, "closed": browser_login.cancel(key)}
+        from admin.platform.qwenwork.services import claim_state
+        row = claim_state.get_by_account(int(account_id or 0))
+        return row or {}
+    except Exception:  # noqa: BLE001
+        return {}

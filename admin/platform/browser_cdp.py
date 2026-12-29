@@ -43,6 +43,7 @@ Origin 直接 403。不带 Origin 的连接在回环上是被接受的 —— �
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -235,10 +236,14 @@ class LocalBrowser:
     """
 
     def __init__(self, *, window_size: str = "1280,900",
-                 binary: str = "", extra_args: tuple[str, ...] = ()):
+                 binary: str = "", extra_args: tuple[str, ...] = (),
+                 headless: bool = False):
         self.binary = binary or find_browser()
         self.window_size = window_size
         self.extra_args = tuple(extra_args)
+        #: 无头模式只给「不需要用户看」的场景用（凭证截图 / 纯协议票据），
+        #: 登录接力仍要带窗口 ——「让用户自己登录」是这个类的第一用途。
+        self.headless = bool(headless)
         self.port = 0
         self.profile_dir = ""
         self.context_id = ""
@@ -310,6 +315,9 @@ class LocalBrowser:
             "about:blank",
         ]
         args.extend(self.extra_args)
+        if self.headless:
+            args.extend(["--headless=new", "--hide-scrollbars", "--disable-gpu",
+                         "--mute-audio"])
         if platform.system() == "Linux":
             # 容器里没有 CAP_SYS_ADMIN，沙箱起不来；/dev/shm 常只有 64MB。
             args[1:1] = ["--no-sandbox", "--disable-dev-shm-usage"]
@@ -387,6 +395,105 @@ class LocalBrowser:
                 or detail.get("text")
             raise CDPError("页面 JS 出错：%s" % text)
         return (result.get("result") or {}).get("value")
+
+    # ---- 页面自动化：视口 / 等待 / 输入 / 截图 ----
+    #
+    # 这几条是**纯 CDP** 实现的，替代 playwright 那类重依赖：凭证截图与
+    # 人机票据都只要「模拟手机视口 → 跑页面 JS → 截一张 → 点一次」，
+    # 为这点事往产物里塞 95MB 的 node.exe 不划算（见 cdp_ws 模块头的取舍）。
+    def command(self, target_id: str, method: str, params: dict | None = None, *,
+                timeout: float = DEFAULT_TIMEOUT) -> dict:
+        """在指定标签页上发一条原始 CDP 命令（Page / Emulation / Input 域）。"""
+        return self._page(target_id).send(method, params, timeout=timeout)
+
+    def set_viewport(self, target_id: str, *, width: int, height: int,
+                     dpr: float = 1.0, mobile: bool = False) -> None:
+        """模拟设备视口与像素比；截图分辨率 = CSS 尺寸 × dpr。"""
+        self.command(target_id, "Emulation.setDeviceMetricsOverride", {
+            "width": int(width), "height": int(height),
+            "deviceScaleFactor": float(dpr), "mobile": bool(mobile),
+        })
+
+    def wait_until(self, target_id: str, expression: str, *,
+                   timeout: float = 15.0, interval: float = 0.15):
+        """轮询一段返回真值的 JS，直到成立或超时（等价 playwright 的 wait_for_function）。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                value = self.evaluate(
+                    target_id, expression, timeout=min(10.0, max(1.0, timeout)))
+            except CDPError:  # 页面还在导航 / 上下文被换掉，继续等
+                value = None
+            if value:
+                return value
+            time.sleep(interval)
+        raise CDPError("等待页面条件超时：%s" % str(expression)[:80])
+
+    def screenshot(self, target_id: str, *, clip: dict | None = None,
+                   fmt: str = "png", quality: int | None = None) -> bytes:
+        """截一张图，返回原始字节。`clip` 用 CSS 像素（x/y/width/height）。"""
+        params: dict = {"format": fmt, "captureBeyondViewport": False}
+        if fmt in ("jpeg", "webp") and quality:
+            params["quality"] = int(quality)
+        if clip:
+            params["clip"] = {
+                "x": float(clip.get("x", 0)), "y": float(clip.get("y", 0)),
+                "width": float(clip["width"]), "height": float(clip["height"]),
+                "scale": float(clip.get("scale", 1)),
+            }
+        result = self.command(target_id, "Page.captureScreenshot", params,
+                             timeout=30.0)
+        data = str(result.get("data") or "")
+        if not data:
+            raise CDPError("截图返回空数据")
+        return base64.b64decode(data)
+
+    def insert_text(self, target_id: str, text: str) -> None:
+        """往当前焦点插入文本（真实输入通道，受控组件也能收到 input 事件）。"""
+        self.command(target_id, "Input.insertText", {"text": str(text)})
+
+    def mouse_click(self, target_id: str, x: float, y: float, *,
+                    button: str = "left", approach: bool = False) -> None:
+        """在页面坐标处发一次真实鼠标点击（按下 + 抬起）。
+
+        `approach=True` 时先补一串 `mouseMoved`：人机验证的风控面（阿里云 Captcha、
+        极验一类）会把「鼠标凭空出现在元素上」判成脚本点击 —— 只有按下/抬起、
+        没有移动轨迹的点击，实测回「验证失败，请刷新」。补上短轨迹才像人。
+        """
+        x, y = float(x), float(y)
+        if approach:
+            for dx, dy in ((-120, -70), (-70, -40), (-34, -20), (-14, -8), (-4, -2), (0, 0)):
+                self.command(target_id, "Input.dispatchMouseEvent", {
+                    "type": "mouseMoved", "x": x + dx, "y": y + dy,
+                    "button": "none", "buttons": 0,
+                })
+                time.sleep(0.05)
+        else:
+            self.command(target_id, "Input.dispatchMouseEvent", {
+                "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0,
+            })
+
+        point = {"x": x, "y": y, "button": button, "buttons": 1, "clickCount": 1}
+        self.command(target_id, "Input.dispatchMouseEvent",
+                     {**point, "type": "mousePressed"})
+        time.sleep(0.06)
+        self.command(target_id, "Input.dispatchMouseEvent",
+                     {**point, "type": "mouseReleased", "buttons": 0})
+
+    def close_page(self, target_id: str) -> None:
+        """关掉一个标签页（连它的 CDP 会话一起收）。"""
+        conn = self._pages.pop(target_id, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._browser is not None and self.alive:
+            try:
+                self._browser.send("Target.closeTarget", {"targetId": target_id},
+                                   timeout=5.0)
+            except Exception:  # noqa: BLE001 - 已经关了就是成功
+                pass
 
     # ---- Cookie ----
     def cookies(self) -> list[dict]:

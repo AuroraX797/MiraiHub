@@ -320,7 +320,25 @@ FLOWS: dict[str, dict[str, Any]] = {
     #    全套 `X-QwenWork-*` 头、`nonce`/`machine_id` 是 UUID；链接一次性，
     #    服务端不能预检（会 409 REPLAYED）。
     "qwenwork": {
-        "kind": "browser",
+        "kind": "phone",
+        # 手机号纯协议：发码 → 验码（服务端换 OAuth refresh_token 并入库，入库后自动判断/领取会员）。
+        # 人机票据不传时服务端无头组件取一次；勾选授权由服务端默认同意。
+        "send": {
+            "path": "/api/qwenwork/auth/phone/send",
+            "body": {
+                "phone": "form.phone",
+                "country_code": "form.countryDigits",
+                "?captcha_token": "session.captcha_token|=",
+            },
+        },
+        "verify": {
+            "path": "/api/qwenwork/auth/phone/verify",
+            "body": {
+                "auth_id": "session.auth_id",
+                "phone": "form.phone",
+                "code": "form.code",
+            },
+        },
         "begin": {"path": "/api/qwenwork/auth/start"},
         "poll": {
             "path": "/api/qwenwork/auth/poll",

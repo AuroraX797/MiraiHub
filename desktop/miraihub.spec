@@ -26,6 +26,8 @@ datas = [(str(root / 'admin/static'), 'admin/static'),
          # 各平台的目录快照（模型清单兜底）。漏打包时 EXE 启动会刷
          # 「trae 目录加载失败」——不影响启动，但模型列表会缺兜底数据。
          (str(root / 'admin/platform/trae/data'), 'admin/platform/trae/data'),
+         # 千问办公纯协议无痕人机验证：Node VM 沙箱 + 官方 AliyunCaptcha SDK 与 Node runner
+         (str(root / 'admin/platform/qwenwork/services/captcha_node'), 'qwenwork_captcha_node'),
          (str(root / 'turing_helper.js'), '.'),
          # 配置模板：客户端版没有仓库目录，靠它才知道"这版新增了哪些开关"。
          # 漏打包不致命（env_sync 找不到模板就跳过），但用户就永远看不到新配置。

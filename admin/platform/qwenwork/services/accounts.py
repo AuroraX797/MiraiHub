@@ -280,6 +280,24 @@ def import_record(db: Session, record: dict, *,
         "machine_id": str(record.get("machine_id") or ""),
         "source": str(record.get("source") or "import"),
     }
+    # 手机号纯协议登录的网页会话 token（领会员/阿里云绑定接口只认这个 Cookie 会话，
+    # OAuth access token 只能用于数据面）与绑定手机号，一并落盘供自动领取使用。
+    if record.get("web_token"):
+        payload["web_token"] = str(record.get("web_token") or "")
+    if record.get("phone"):
+        payload["phone"] = str(record.get("phone") or "")
+    # 手工导入网页登录 token 时：若 token 本身是网页会话 JWT（aud=user），
+    # 直接当作 web_token 使用，导入后就能自动判断/领取会员。
+    if not payload.get("web_token"):
+        try:
+            seg = token.split(".")[1]
+            seg += "=" * (-len(seg) % 4)
+            claims = json.loads(__import__("base64").urlsafe_b64decode(seg))
+            if isinstance(claims, dict) and claims.get("aud") == "user":
+                payload["web_token"] = token
+        except Exception:  # noqa: BLE001
+            pass
+    # 保留可能透传的领取结果字段（避免下次 upsert 时丢）
     if not refresh:
         # 没有 RT 的号：打上「不可续期」标记，续期任务会跳过它而不是反复撞刷新端点
         payload["renewable"] = False
@@ -306,6 +324,15 @@ def import_record(db: Session, record: dict, *,
         payload["expires_at"] = int(time.time()) + 3600
 
     account = _upsert(db, payload)
+    # 入库后自动判断会员领取状态：只有拿到网页会话凭证（web_token，手机号纯协议
+    # 登录会带）才能调领取接口。异步执行，不阻塞入库响应。
+    if record.get("web_token") or payload.get("web_token"):
+        try:
+            from admin.platform.qwenwork.services import auto_claim
+
+            auto_claim.schedule_auto_claim(account.id, delay=0.3)
+        except Exception:  # noqa: BLE001
+            logger.info("千问办公自动领取调度失败（不影响入库）", exc_info=True)
     return {"ok": True, "account_id": account.id, "uid": payload["uid"],
             "name": account.name, "account": account}
 
@@ -511,7 +538,7 @@ def public_view(account: Account, *, usage: dict | None = None) -> dict:
                       or getattr(account, "balance_remain", 0) or 0)
     total = float(snapshot.get("total")
                   or getattr(account, "balance_total", 0) or 0)
-    return {
+    view = {
         "id": account.id,
         # 前端按账号归属平台选接口（刷新/删除/禁用），少了这个字段就会
         # 一律退回默认平台的路由。
@@ -547,6 +574,19 @@ def public_view(account: Account, *, usage: dict | None = None) -> dict:
         if account.last_used_at else None,
         "quota_live": bool(usage),
     }
+    # 会员领取状态机（中文阶段）：读持久化状态文件，无记录则如实空
+    try:
+        from admin.platform.qwenwork.services import claim_state
+
+        st = claim_state.get(str(account.uid or "")) or claim_state.get_by_account(account.id) or {}
+        if st:
+            view["claim_phase"] = st.get("phase", "")
+            view["claim_label"] = st.get("label", "")
+            view["claim_message"] = st.get("message", "")
+            view["claim_updated_at"] = st.get("updated_at_text", "")
+    except Exception:  # noqa: BLE001
+        pass
+    return view
 
 
 def _snapshot(account: Account) -> dict:

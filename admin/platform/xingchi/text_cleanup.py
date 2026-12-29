@@ -23,32 +23,37 @@ def _placeholder_message(item) -> bool:
     return "".join(part["text"] for part in parts) == _PLACEHOLDER
 
 
-def clean_response(response):
+def clean_response(response, *, keep_output_indices=False):
     """Drop an exact assistant placeholder; preserve all other text byte-for-byte."""
     if not isinstance(response, dict):
         return response
     result = copy.deepcopy(response)
     output = result.get("output")
     if isinstance(output, list):
-        filtered = [item for item in output if not _placeholder_message(item)]
-        if (len(filtered) != len(output)
-                and result.get("output_text") == _PLACEHOLDER):
-            result["output_text"] = ""
+        filtered = []
+        for item in output:
+            if not _placeholder_message(item):
+                filtered.append(item)
+                continue
+            if result.get("output_text") == _PLACEHOLDER:
+                result["output_text"] = ""
+            if keep_output_indices:
+                # Chat checks the snapshot against already streamed indices.
+                # Keep an empty slot so later text and tools retain their ids.
+                filtered.append(dict(item, content=[]))
         result["output"] = filtered
     return result
 
 
 class TextCleanup:
-    """Hold an assistant message until its complete content is known.
+    """Hold each assistant message while it could be a lone U+200B.
 
-    The only transformed value is a complete assistant message whose sole
-    output-text body is U+200B. If any real or additional content appears, the
-    buffered events are released unchanged. Holding starts at output_item.added
-    and ends at output_item.done (or a terminal response), so ordinary text is
-    delayed only until its first meaningful delta.
+    An ordinary delta releases the message before item.done. Interleaved
+    messages keep their wire order until every earlier candidate is resolved.
     """
 
-    def __init__(self):
+    def __init__(self, *, keep_output_indices=False):
+        self.keep_output_indices = keep_output_indices
         self.indices = {}
         self.pending_keys = set()
         self.dropped_keys = set()
@@ -88,18 +93,18 @@ class TextCleanup:
         return self._key(event)
 
     def _release(self):
-        events = [event for event in self.pending_events if self._key(event) not in self.dropped_keys]
+        events = [event for event in self.pending_events
+                  if event.get("type") == "error" or event.get("type") in _TERMINALS
+                  or self._key(event) not in self.dropped_keys]
         for event in events:
             if (isinstance(event.get("type"), str) and event.get("type") in _TERMINALS
                     and isinstance(event.get("response"), dict)):
-                event["response"] = clean_response(event["response"])
+                event["response"] = clean_response(
+                    event["response"], keep_output_indices=self.keep_output_indices)
         self.pending_events = []
         self.pending_keys.clear()
         self.dropped_keys.clear()
         return events
-
-    def _drop_pending(self):
-        return self._release()
 
     def feed(self, event):
         result = copy.deepcopy(event)
@@ -107,10 +112,7 @@ class TextCleanup:
             return [result]
         kind = result.get("type")
         if not isinstance(kind, str):
-            if self.pending:
-                self.pending_events.append(result)
-                return []
-            return [result]
+            return self.finish() + [result]
         key = self._register(result)
 
         if not self.pending:
@@ -126,7 +128,8 @@ class TextCleanup:
             if kind == "response.output_item.done" and _placeholder_message(result.get("item")):
                 return []
             if kind in _TERMINALS and isinstance(result.get("response"), dict):
-                result["response"] = clean_response(result["response"])
+                result["response"] = clean_response(
+                    result["response"], keep_output_indices=self.keep_output_indices)
             return [result]
 
         self.pending_events.append(result)
@@ -138,12 +141,27 @@ class TextCleanup:
                 if _placeholder_message(item):
                     self.dropped_keys.add(key)
 
+        if kind in {"response.output_text.delta", "response.refusal.delta"} and key in self.pending_keys:
+            delta = result.get("delta")
+            if isinstance(delta, str) and delta and delta != _PLACEHOLDER:
+                # A real delta rules out a lone placeholder for this item only.
+                # Other interleaved messages may still need to be filtered.
+                self.dropped_keys.discard(key)
+                self.pending_keys.discard(key)
+                if not self.pending_keys:
+                    return self._release()
+
         if kind == "response.output_item.done" and key in self.pending_keys:
             if _placeholder_message(result.get("item")):
                 self.dropped_keys.add(key)
             self.pending_keys.discard(key)
             if not self.pending_keys:
                 return self._release()
+
+        # A standalone error is a terminal too. Never wait for an item.done
+        # after it, even if an unfinished assistant shell is buffered.
+        if kind == "error" or (kind in _TERMINALS and not isinstance(result.get("response"), dict)):
+            return self._release()
 
         if kind in _TERMINALS and isinstance(result.get("response"), dict):
             original = result["response"]

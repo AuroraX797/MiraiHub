@@ -132,11 +132,26 @@ python admin/platform/skill/scripts/verify_platform.py  # 接入后验收
 | 普通 | `normal` | 增加常见联系方式等个人信息规则 |
 | 严格 | `strict` | 扩大识别范围，更容易误判代码、路径和业务编号 |
 
-- 保护按实际路由生效。星驰先在本地恢复可用的会话历史，再检查消息和工具结果。其他平台检查出站前的协议请求体，不提供星驰专用的多轮映射。若 WorkBuddy 已开启原有 `MASK_ENABLED` 可逆遮罩，可与基础保护配合，普通或严格档同时启用会返回 409。
+- 保护按实际路由生效。星驰先在本地恢复可用的会话历史，再检查消息和工具结果。其他平台检查出站前的协议请求体，不提供星驰专用的多轮映射。若 WorkBuddy 已开启原有 `MASK_ENABLED` 可逆遮罩，可与基础保护配合。普通或严格档的设置可以保存。两种保护同时启用时，推理请求会返回 HTTP 409（`outbound_privacy_conflict`）并停止转发，系统不会自动降低档位。请改为基础保护或关闭可逆遮罩。
 - 星驰可选用[本地 Magpie 程序](tools/magpie-redact/README.md)。把 `XINGCHI_MAGPIE_BIN` 设为已编译程序的绝对路径后重启，在平台面板里配置分类动作、词表和规则。**警告会原样发送匹配文本**，需要保密时应选遮盖或拦截。规则导出文件含明文，需妥善保存。
-- 映射按调用方和会话隔离。多个子会话共用父会话时，请为它们提供各自稳定的线程或子会话标识。映射只留在网关进程内，重启、超时回收或切换策略后，部分续写需要重新提供上下文。工具参数只有在通过结构校验和相应还原检查后才会交付。已配置的引擎不可用或必需规则无法读取时，网关停止转发。
+- 映射按调用方和会话隔离。多个子会话共用父会话时，请为它们提供各自稳定的线程或子会话标识。映射只留在网关进程内，重启、超时回收或切换策略后，部分续写需要重新提供上下文。工具参数只有在通过结构校验和相应还原检查后才会交付。转发前若必需的引擎或规则不可用，网关会停止转发，返回 HTTP 503 和可读的错误信息。错误码为 `xingchi_privacy_unavailable` 或 `outbound_privacy_unavailable`。
 - 本模块检查文本，不会对图片做 OCR、遮挡像素或识别所有附件内容。脱敏后的上下文仍可能包含可识别信息。开启保护时，网关请求诊断缓存只保留元数据。反向代理、调试工具及第三方平台日志需分别配置。
 - 可选的 `XINGCHI_MAGPIE_HISTORY` 指向私有目录下的独立 SQLite 文件，记录命中类别、动作、时间及计数，不保存试用原文或还原映射。未设置时统计不可用。不要把统计文件、规则导出或程序二进制提交到仓库。
+
+#### 从源码构建可选的星驰脱敏程序
+
+仓库已包含固定版本的 Magpie 源码。构建前可用 [upstream.json](tools/magpie-redact/upstream.json) 核对上游提交和 53 个文件的 Git 对象编号。使用 Go 1.26 或更高版本，在仓库根目录执行以下命令。
+
+```sh
+cd tools/magpie-redact
+export CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off
+go mod download golang.org/x/net
+go mod verify
+go test -mod=readonly ./...
+go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w' -o magpie-redact .
+```
+
+[构建和验证说明](tools/magpie-redact/README.md) 包含 Windows PowerShell 命令、离线依赖准备和分发许可。运行时无需安装 Go。
 
 ### 🛡 风控哨兵
 

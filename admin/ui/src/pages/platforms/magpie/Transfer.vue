@@ -142,6 +142,7 @@ async function send(download: boolean) {
         </button>
       </div>
     </div>
+    <p class="mp-export-warning">{{ label.caution }}</p>
     <p>{{ label.scope }}</p>
     <div v-if="section" class="mp-body" @keydown.esc.stop.prevent="close">
       <template v-if="section === 'import'">
@@ -171,7 +172,6 @@ async function send(download: boolean) {
           </label>
         </template>
       </template>
-      <p v-else class="mp-warning">{{ label.caution }}</p>
       <div class="mp-buttons">
         <button type="button" :disabled="disabled" @click="close">{{ label.cancel }}</button>
         <button
@@ -209,7 +209,7 @@ textarea::placeholder { color: var(--fg-2); }
 .mp-warning { color: color-mix(in srgb, var(--warn) 55%, var(--fg)); }
 label { display: flex; align-items: flex-start; gap: var(--sp-2); cursor: pointer; }
 label input { accent-color: var(--brand); flex: none; height: 16px; width: 16px; margin: 2px 0 0; }
-.mp-error { color: var(--danger); }
+.mp-export-warning, .mp-error { color: var(--danger); }
 :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 :disabled { opacity: .6; cursor: default; }
 </style>

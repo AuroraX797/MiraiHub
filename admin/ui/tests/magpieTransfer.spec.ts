@@ -122,6 +122,7 @@ describe('Transfer editor', () => {
 
   it('warns before copying plain text and never exports revision, switch or history data', async () => {
     const writes = vi.spyOn(Storage.prototype, 'setItem')
+    expect(wrapper.get('.mp-export-warning').text()).toContain('明文词表')
     await button('导出配置').trigger('click')
     expect(wrapper.text()).toContain('明文')
     expect(copyText).not.toHaveBeenCalled()

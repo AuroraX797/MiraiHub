@@ -209,10 +209,36 @@ def _retry_after_from(body: str, header=None) -> int | None:
     return None
 
 
+def _exceeds_json_depth(body: str, max_depth: int = 500) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+    return False
+
+
 def _retryable_preopen_503(exc: client.UpstreamError) -> bool:
     """Only an explicit pre-response 503 without a known balance failure."""
     # Oversized/deep error bodies stay outside the automatic replay boundary.
-    if exc.status != 503 or len(exc.body) > _MAX_ERROR_CODE_CHARS:
+    if (exc.status != 503 or getattr(exc, "body_incomplete", False)
+            or not isinstance(exc.body, str) or len(exc.body) > _MAX_ERROR_CODE_CHARS
+            or _exceeds_json_depth(exc.body)):
         return False
     try:
         payload = json.loads(exc.body)
@@ -1812,12 +1838,14 @@ class _ChatStreamShim:
 
 
 def _read_upstream_chunk(resp) -> bytes:
-    # read1 returns available bytes without waiting for LF or a full buffer.
+    """Read available bytes. A plain read(n) may block until all n arrive."""
     read1 = getattr(resp, "read1", None)
     if callable(read1):
-        return read1(64 * 1024)
+        return read1(64 * 1024) or b""
     readline = getattr(resp, "readline", None)
-    return readline() if callable(readline) else resp.read(64 * 1024)
+    if callable(readline):
+        return readline() or b""
+    return resp.read(1) or b""
 
 
 def _drain(resp, *, response_state=None, usage_sink=None, observation=None, close_source=True,
@@ -1947,7 +1975,7 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
     tool_by_index: dict[int, dict] = {}
 
     def translated():
-        cleanup = TextCleanup()
+        cleanup = TextCleanup(keep_output_indices=True)
         try:
             for event in _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES).feed(raw, final=True):
                 for cleaned in cleanup.feed(event):
@@ -2043,7 +2071,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
     state = response_state if response_state is not None else {}
     shim = _ChatStreamShim(model, response_state=state, include_usage=chat_include_usage) if mode == 'chat' else None
     decoder = _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES)
-    text_cleanup = TextCleanup()
+    text_cleanup = TextCleanup(keep_output_indices=shim is not None)
     pending_wire = bytearray()
     wire_start = 0
     accepted_wire_end = 0
@@ -2072,7 +2100,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             try:
                 for event, end_offset in decoder.feed_with_offsets(raw, final=final):
                     rejected_event_start = accepted_wire_end
-                    had_pending = text_cleanup.pending
+                    held = len(text_cleanup.pending_events)
                     cleaned_events = text_cleanup.feed(event)
                     for cleaned in cleaned_events:
                         chunks.extend(accept(cleaned))
@@ -2084,9 +2112,9 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
                         if cleaned_events or not text_cleanup.pending:
                             original = bytes(pending_wire[:length])
                             del pending_wire[:length]
-                            if (cleaned_events and not had_pending
-                                    and len(cleaned_events) == 1
-                                    and cleaned_events[0] == event):
+                            # Holding a message until its first delta must not
+                            # discard SSE ids, comments or native line endings.
+                            if len(cleaned_events) == held + 1 and cleaned_events[-1] == event:
                                 chunks.append(original)
                             else:
                                 chunks.extend(_sse(cleaned) for cleaned in cleaned_events)
@@ -2222,6 +2250,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             partial = partial[:max(0, min(len(partial), terminal_offset))]
         observe_bytes(partial, final=True)
         for chunk in final_chunks:
+            _mark_first_byte(state)
             yield chunk
         if state.get('terminal_received'):
             reason = 'eof'
@@ -2773,16 +2802,16 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
             raise CompactionBlocked(stats["blocked_reason"])
         # Rebuild the wire copy on each tighter retry. Keep declarations intact
         # on the prepared body for response validation and continuation history.
-        wire = packed
+        prepared = packed
         if native is not None:
             if privacy.collaboration_routes(packed):
-                wire = privacy.project_collaboration(packed)
+                packed = privacy.project_collaboration(packed)
         elif privacy_mode != "debug":
-            wire = privacy.collaboration_wire(packed)
+            packed = privacy.collaboration_wire(packed)
         # Archival envelopes can expand the wire representation after fit().
         from admin.platform.xingchi.services import fit_context
         if (fit_context.enabled() and fit_context.max_bytes()
-                and fit_context.body_bytes(wire) > fit_context.max_bytes()):
+                and fit_context.body_bytes(packed) > fit_context.max_bytes()):
             raise ContextBudgetExceeded(fit_context.guard_message({"byte_limit_exceeded": True}))
         try:
             open_kwargs = {"on_abandoned": _close_source}
@@ -2790,10 +2819,11 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                 # 只有真的配了出口才带这个关键字：没配时保持原来的调用形状，
                 # 老测试和「直连」语义都不受影响。
                 open_kwargs["proxy"] = proxy
-            resp = await _thread_result(client.open_stream, "/v1/responses", wire, key,
+            resp = await _thread_result(client.open_stream, "/v1/responses", packed, key,
                                         **open_kwargs)
-            return resp, packed
+            return resp, prepared
         except client.UpstreamError as exc:
+            packed = prepared
             code = _http_upstream_error(exc.body).get("code")
             if exc.status == 400 and code == "session_turn_limit_exceeded":
                 if attempt or compact_mode != "fold":
@@ -3121,12 +3151,12 @@ async def _open_upstream(key: str, body: dict, *, proxy: str = "",
     # Codex 会把子代理的纯文本写进 encrypted_content；上游当密文解就整条失败。
     # 这一步只把「假密文」还原成 input_text，真 Fernet 密文原样保留。
     body, _repair_stats = _repair_encrypted_history(body)
+    if privacy_mode != "debug":
+        body = await _prepare_private_history(body, privacy_mode, native)
     observe.safe(_PREPARATION_OBSERVER.get(), "preparation", {
         "sanitized_encrypted": _repair_stats.get("sanitized", 0),
         "converted_encrypted": _repair_stats.get("items", 0) + _repair_stats.get("parts", 0),
         "dropped_encrypted": _repair_stats.get("dropped", 0)})
-    if privacy_mode != "debug":
-        body = await _prepare_private_history(body, privacy_mode, native)
     # 体积预算（token）与轮次预算（条数）是两件事：compaction 只管后者。
     # 这条闸在 compaction 之前，因为超了就根本不该发出去。
     body, fit_stats = _fit_context(body)
@@ -3152,9 +3182,8 @@ def _fit_context(body: dict) -> tuple[dict, dict]:
         if not fit_context.enabled():
             return body, {"action": "kept", "disabled": True}
         fitted, stats = fit_context.fit(body)
-    except Exception as exc:
-        logger.warning("星驰上下文裁剪异常，保留原上下文（%s）", type(exc).__name__)
-        return body, {"action": "kept", "error": True}
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise CompactionBlocked("context_estimation_failed") from exc
     action = stats.get("action")
     if action == "trimmed":
         logger.warning("星驰请求超上下文预算：裁剪历史 %d 条（%s → %s token，预算 %s）",
@@ -3288,21 +3317,19 @@ async def _close_source(resp):
         return
     try:
         with anyio.move_on_after(3, shield=True):
-            await _thread_result(_shutdown_and_close_source, resp)
+            # A blocked read can occupy every asyncio worker. Queueing the
+            # interrupt on that executor would leave it behind the read itself.
+            close = _retain_cleanup(asyncio.create_task(
+                anyio.to_thread.run_sync(_shutdown_and_close_source, resp)))
+            await asyncio.shield(close)
     except BaseException:
         pass
 
 
-#: 首字节闸：上游接上之后多久还不吐第一个字节就换号。
-#:
-#: 为什么要有（2026-12-09 20:38 现场）：一条请求挂了 10 分 50 秒才拿到首字，
-#: 最后 `upstream_stream_read_error`、0 token。上游「接了但排队」时网关只能干等，
-#: 客户端看到的就是彻底堵死。这里改成：等不到首字节就关掉、换下一个号重试，
-#: 客户端全程无感（还没给它写过任何字节）。
+# Bound the wait after upstream acceptance. Silence does not prove that the
+# upstream did no work, so a timeout must not trigger a second submission.
 FIRST_BYTE_ENV = "XINGCHI_FIRST_BYTE_SECONDS"
 FIRST_BYTE_DEFAULT = 75.0
-#: 首字节超时最多连续换几个号（再多就说明站点整体排队，不是号的错）
-FIRST_BYTE_RETRIES = 2
 
 
 def first_byte_seconds() -> float:
@@ -3361,15 +3388,28 @@ _FIRST_EVENT_PART_EVENTS = frozenset({
 _FIRST_EVENT_PART_TYPES = frozenset({"output_text", "summary_text", "reasoning_text"})
 
 
+def _has_response_output(response: dict) -> bool:
+    usage = response.get("usage")
+    return bool(response.get("output") or response.get("output_text") or (
+        isinstance(usage, dict) and (usage.get("output_tokens") or usage.get("completion_tokens"))))
+
+
 def _empty_prelude_event(event: dict) -> bool:
     """上游开了空壳 item / part（尚无正文、工具参数）时仍是 prelude，可安全换号重试。
 
     语义借鉴 magpie-plugin-xingchi 的 emptyPrelude：空 message 的 content=[]、
     空文本 part 的 text="" 都不算「已经开始输出」。任何非空内容或工具调用都不算。
     """
-    if not isinstance(event, dict):
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
         return False
-    kind = str(event.get("type") or "")
+    kind = event["type"]
+    if kind in {"response.created", "response.in_progress", "response.queued"}:
+        response = event.get("response", {})
+        return isinstance(response, dict) and not (
+            _has_response_output(response) or response.get("error"))
+    if kind in {"response.output_text.delta", "response.refusal.delta",
+                "response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+        return event.get("delta") == ""
     if kind == "response.output_item.added":
         item = event.get("item")
         return (isinstance(item, dict) and item.get("type") == "message"
@@ -3377,57 +3417,39 @@ def _empty_prelude_event(event: dict) -> bool:
     if kind in _FIRST_EVENT_PART_EVENTS:
         part = event.get("part")
         return (isinstance(part, dict)
-                and part.get("type") in _FIRST_EVENT_PART_TYPES
+                and isinstance(part.get("type"), str)
+                and part["type"] in _FIRST_EVENT_PART_TYPES
                 and part.get("text") == "")
     return False
 
 
 def _first_event_recovery_kind(chunk: bytes) -> tuple[str, str]:
-    """首块里的失败属于 "loop" / "transient" 还是不可恢复 ""。
-
-    只看真正排在任何真实输出之前的失败帧（复用 _first_event_failure 的
-    顺序约束），再按 magpie recoveryKind 的优先级判定：永久错误 > 状态码 > 回环 > 瞬时。
-    返回 (kind, code)。
-    """
-    first_code = _first_event_failure(chunk)
-    if not first_code:
+    """Allow recovery only before any output, side effect or ambiguous event."""
+    event = _first_failure_event(chunk)
+    if event is None:
         return "", ""
-    if first_code == "upstream_loop":
-        return "loop", "upstream_loop"
-    for line in chunk.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            event = json.loads(payload)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or str(event.get("type") or "") not in _FAILURE_EVENT_TYPES:
-            continue
-        error = event.get("error")
-        response = event.get("response") if isinstance(event.get("response"), dict) else {}
-        if not isinstance(error, dict):
-            error = response.get("error") if isinstance(response.get("error"), dict) else {}
-        code = str(error.get("code") or error.get("type") or "")
-        etype = str(error.get("type") or "")
-        message = str(error.get("message") or "")
-        text = " ".join(part for part in (code, etype, message) if part)
-        if _FIRST_EVENT_PERMANENT_RE.search(text) or _FIRST_EVENT_MODEL_UNAVAILABLE_RE.search(text):
+    response = event.get("response") if isinstance(event.get("response"), dict) else {}
+    error = event.get("error")
+    if not isinstance(error, dict):
+        error = response.get("error") if isinstance(response.get("error"), dict) else event
+    code = str(error.get("code") or error.get("type") or "")
+    etype = str(error.get("type") or "")
+    message = str(error.get("message") or "")
+    text = " ".join(part for part in (code, etype, message) if part)
+    if _FIRST_EVENT_PERMANENT_RE.search(text) or _FIRST_EVENT_MODEL_UNAVAILABLE_RE.search(text):
+        return "", ""
+    status = response.get("status_code") if isinstance(response.get("status_code"), int) else None
+    if status is None and isinstance(error.get("status_code"), int):
+        status = error.get("status_code")
+    if status in (401, 402, 403, 404, 422):
+        if not (status == 403 and "upstream access forbidden" in text.lower()):
             return "", ""
-        status = response.get("status_code") if isinstance(response.get("status_code"), int) else None
-        if status is None and isinstance(error.get("status_code"), int):
-            status = error.get("status_code")
-        if status in (401, 402, 403, 404, 422):
-            if not (status == 403 and "upstream access forbidden" in text.lower()):
-                return "", ""
-        if (_FIRST_EVENT_TRANSIENT_RE.search(text)
-                or code.lower() in _RETRYABLE_FIRST_EVENTS
-                or status in (408, 429, 500, 502, 503, 504)):
-            return "transient", code or "upstream_error"
-        return "", ""
+    if code == "upstream_loop" or _is_loop_text(code, message):
+        return "loop", "upstream_loop"
+    if (_FIRST_EVENT_TRANSIENT_RE.search(text)
+            or code.lower() in _RETRYABLE_FIRST_EVENTS
+            or status in (408, 429, 500, 502, 503, 504)):
+        return "transient", code or "upstream_error"
     return "", ""
 
 
@@ -3505,90 +3527,35 @@ def _is_preheader_connection_error(exc: BaseException) -> bool:
 LOOP_RETRIES = 5
 
 
-def _first_event_failure(chunk: bytes) -> str:
-    """首块里如果已经是一条失败事件，返回它的 code；没有/没成形就返回空串。
-
-    只解析**完整的** `data: {...}` 行：半截 JSON 一律当作「还没成形」，
-    宁可让 `_relay` 继续走正常路径，也不能因为误判把好请求搅乱。
-    """
-    if not chunk:
-        return ""
-    for line in chunk.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            event = json.loads(payload)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = str(event.get("type") or "")
-        # 同一块缓冲里若真实正文/工具事件排在失败之前，说明首块已经在出内容，
-        # 失败属于「输出后失败」，绝不能重放（magpie !scanner.started 规则）。
-        if kind in _CONTENT_EVENT_TYPES and not _empty_prelude_event(event):
-            return ""
-        if kind not in ("error", "response.failed"):
-            continue
-        error = event.get("error")
-        if not isinstance(error, dict):
+def _first_failure_event(chunk: bytes) -> dict | None:
+    """Only a complete SSE failure before any non-prelude event can be retried."""
+    try:
+        for event in _SSEDecoder().feed(chunk):
+            if _empty_prelude_event(event):
+                continue
+            if _terminal_status(event) not in {"error", "failed"}:
+                return None
             response = event.get("response")
-            error = response.get("error") if isinstance(response, dict) else None
-        if not isinstance(error, dict):
-            error = {}
-        code = str(error.get("code") or error.get("type") or kind)
-        if _is_loop_text(code, error.get("message"), payload):
-            # 回环的 code 是站点自造的陌生值（也可能是 `upstream_error`），
-            # 只有原文能认出来。归一成固定 code，让重试预算能按类识别。
-            return "upstream_loop"
-        return code
-    return ""
-
-
-def _first_event_retryable(code: str) -> bool:
-    """首块失败是不是「换个号可能就好了」。"""
-    return str(code or "").strip().lower() in _RETRYABLE_FIRST_EVENTS
+            if isinstance(response, dict) and _has_response_output(response):
+                return None
+            return event
+    except _SSEProtocolError:
+        # Relay protocol errors through the normal decoder. Never retry them.
+        return None
+    return None
 
 
 def _first_event_detail(chunk: bytes, limit: int = 160) -> str:
-    """把首块里失败事件的 `message` 抠出来，用在日志与最终报错文案里。"""
-    if not chunk:
-        return ""
-    for line in chunk.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        try:
-            event = json.loads(line[5:].strip())
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        error = event.get("error")
-        if not isinstance(error, dict):
-            response = event.get("response")
-            error = response.get("error") if isinstance(response, dict) else None
-        if isinstance(error, dict) and error.get("message"):
-            return str(error["message"])[:limit]
-    return ""
+    event = _first_failure_event(chunk) or {}
+    error = event.get("error")
+    if not isinstance(error, dict):
+        response = event.get("response")
+        error = response.get("error") if isinstance(response, dict) else event
+    return str(error.get("message") or "")[:limit] if isinstance(error, dict) else ""
 
 
-#: 「上游接上之后一直吐心跳、却始终不出内容」的等待上限（秒）。
-#:
-#: 2026-12-10 现场：`gpt-6.1-sol` 的四条请求 ttfb 32~35 秒、只收到 45~51 字节，
-#: 接下来 5 分钟一个事件都没有（`observe` 里 `events=0`），最后客户端 299 秒
-#: 自己断开。那 51 字节是站点发的 SSE 注释心跳 —— 它让**socket 永不空闲**，
-#: 所以 `XINGCHI_STREAM_IDLE_SECONDS` 管不到这种情况。
-#:
-#: 这个闸门换一个口径：只等「真正的 data 事件」。等不到就换号重试 ——
-#: 此刻客户端只见过注释（SSE 语义上是空字节），换号对它完全透明。
+# An SSE heartbeat keeps the socket alive but does not start the response.
 CONTENT_GATE_ENV = "XINGCHI_CONTENT_GATE_SECONDS"
-#: 默认 60 秒：实测这类长上下文请求的首个事件在 10~35 秒之间到，60 秒给了
-#: 约两倍余量；再长就等于让客户端替网关判死。最坏情况 3 个号 × 60 秒 = 180 秒，
-#: 仍在客户端 5 分钟耐心之内。
 CONTENT_GATE_DEFAULT = 60.0
 CONTENT_GATE_MAX = 300.0
 
@@ -3605,16 +3572,6 @@ def content_gate_seconds() -> float:
     if value <= 0:
         return 0.0
     return value if 5.0 <= value <= CONTENT_GATE_MAX else CONTENT_GATE_DEFAULT
-
-
-_CONTENT_EVENT_TYPES = frozenset({
-    "response.output_item.added", "response.content_part.added",
-    "response.output_text.delta", "response.refusal.delta",
-    "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
-    "response.function_call_arguments.delta", "response.output_item.done",
-    "response.completed", "response.incomplete",
-})
-_FAILURE_EVENT_TYPES = frozenset({"error", "response.failed"})
 
 
 #: 首块只有 `response.created` / `in_progress` 时，再多等这么一小会儿。
@@ -3634,6 +3591,8 @@ def first_event_guard_seconds() -> float:
     try:
         value = float(raw)
     except (TypeError, ValueError):
+        return FIRST_EVENT_GUARD_DEFAULT
+    if not math.isfinite(value):
         return FIRST_EVENT_GUARD_DEFAULT
     if value <= 0:
         return 0.0            # 显式 0 = 关闭（老行为）
@@ -3657,11 +3616,10 @@ async def _peek_first_content(resp, *, observation=None, first_byte_only=False):
     while True:
         remaining = deadline - time.monotonic()
         read = None
-        done = False
         if remaining > 0:
             read = _retain_cleanup(asyncio.create_task(asyncio.to_thread(_read_upstream_chunk, resp)))
-            done, _ = await asyncio.wait({read}, timeout=remaining)
-        if not done:
+            await asyncio.wait({read}, timeout=remaining)
+        if read is None or not read.done():
             if in_grace:
                 return bytes(buffered), read
             if first_byte_only:
@@ -3669,10 +3627,12 @@ async def _peek_first_content(resp, *, observation=None, first_byte_only=False):
             else:
                 observe.safe(observation, "content_gate_timeout", limit, len(buffered))
             return None, None
-        if read.exception() is not None or not read.result():
-            # Preserve EOF and transport exceptions, including partial bytes.
+        # Preserve EOF and transport exceptions, including partial bytes.
+        if read.exception() is not None:
             return bytes(buffered), read
         chunk = read.result()
+        if not chunk:
+            return bytes(buffered), read
         buffered.extend(chunk)
         if first_byte_only or len(buffered) >= _MAX_PRELUDE_BYTES:
             return bytes(buffered), None
@@ -3687,8 +3647,7 @@ async def _peek_first_content(resp, *, observation=None, first_byte_only=False):
                 return bytes(buffered), None
         try:
             for event in decoder.feed(chunk):
-                if (event.get("type") not in ("response.created", "response.in_progress", "response.queued")
-                        and not _empty_prelude_event(event)):
+                if not _empty_prelude_event(event):
                     return bytes(buffered), None
                 if not in_grace:
                     grace = first_event_guard_seconds()
@@ -4182,7 +4141,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                 resp, upstream_body = await _open_upstream(key, upstream_body, **options)
                 if protected:
                     retry = None
-                    if native is None and _local_tools_only(upstream_body):
+                    if native is None and attempt_cap > 1 and _local_tools_only(upstream_body):
                         def retry(rule, *, narrowed, prepared=upstream_body, key=key, proxy=proxy_url):
                             return _retry_denied_tool(key, prepared, observation, rule=rule,
                                                       narrowed=narrowed, proxy=proxy)
@@ -4198,40 +4157,16 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                     prefetch, pending_read = await _peek_first_content(
                         resp, observation=observation, first_byte_only=content_gate_seconds() <= 0)
                 if prefetch is None:
-                    if protected and not _local_tools_only(upstream_body):
-                        # Hosted tools could already have run, even before a visible event.
-                        return failed(504, "upstream_content_timeout", "星驰上游响应超时。")
-                    first_byte_failures += 1
                     waited = content_gate_seconds() or first_byte_seconds()
-                    last_error = "上游 %.0fs 没有给出任何内容事件" % waited
-                    observe.safe(observation, "content_gate", first_byte_failures, waited)
-                    # 号本身不一定坏（多为站点排队/该号被限流），只给很短的冷却，
-                    # 让本轮换号、也避免同一号被连着重试。
-                    await _thread_result(_account_action, xaccounts.cooldown, acc, 2,
-                                         "content_gate_timeout")
-                    release()
-                    await close_owned()
-                    logger.warning("星驰上游 %.0fs 只发心跳不出内容，换号重试第 %d 次 account=%s",
-                                   waited, first_byte_failures, acc.id)
-                    if first_byte_failures > FIRST_BYTE_RETRIES:
-                        return failed(504, "upstream_content_timeout",
-                                      "上游接下请求后 %.0fs 没有返回任何内容事件"
-                                      "（站点排队 / 该号被限流）" % waited)
-                    continue
-                # ---- 首块就是失败事件时，同样换号 --------------------------
-                #
-                # 站点自己的中继会在**首块**直接回 `response.failed`
-                # （code=`upstream_stream_read_error` / `stream_timeout`），
-                # 2026-12-10 的 0-token 失败大多属于这一类。此刻客户端还没
-                # 收到任何字节，换号重试是纯收益；等 `_relay` 跑起来就只能
-                # 把失败原样转给客户端了。
-                first_fault = _first_event_failure(prefetch)
-                if protected and first_fault and not _local_tools_only(upstream_body):
-                    first_fault = ""
-                rec_kind, rec_code = _first_event_recovery_kind(prefetch) if first_fault else ("", "")
+                    observe.safe(observation, "content_gate", 1, waited)
+                    return failed(504, "upstream_content_timeout",
+                                  "上游接下请求后 %.0fs 没有返回有效事件，已停止重复提交。" % waited)
+                rec_kind, rec_code = "", ""
+                if (prefetch and _recovery_request_allowed(body)
+                        and (not protected or _local_tools_only(upstream_body))):
+                    rec_kind, rec_code = _first_event_recovery_kind(prefetch)
                 if rec_kind == "loop":
-                    first_fault = "upstream_loop"
-                if first_fault == "upstream_loop":
+                    first_fault = rec_code
                     first_byte_failures += 1
                     last_error = first_fault
                     observe.safe(observation, "first_event_failed", first_fault,
@@ -4254,7 +4189,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                                   "这是上游通道问题，账号没有被封，稍后重发即可。"
                                   % (_first_event_detail(prefetch) or "loop detected",
                                      len(tried)))
-                if rec_kind == "transient" and _recovery_request_allowed(body):
+                if rec_kind == "transient" and attempt < attempt_cap:
                     delay = _first_event_recovery_plan(
                         recovery_state, retry_after=_first_event_retry_after(resp))
                     if delay is not None:
@@ -4323,7 +4258,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                     # 顺手把模型清单重同步一次：下次请求就能在控制台上看到新模型。
                     _schedule_model_resync()
                     return failed(404, "model_not_available", message, error=detail)
-                if _is_loop_text(exc.body):
+                if _is_loop_text(exc.body) and _recovery_request_allowed(body):
                     # 站点通道路由回环：坏的是「那条通道」，不是这个号。
                     # 换成另一个号（=另一条通道）通常立刻就好，所以给很短的冷却 +
                     # 更宽的重试预算，让客户端表现为「卡一下接着跑」而不是「任务直接死」。
@@ -4341,7 +4276,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                                   "站点通道路由回环（%s），已换 %d 个号重试仍未恢复："
                                   "这是上游通道问题，账号没有被封，稍后重发即可。"
                                   % (str(detail.get("message") or "")[:120], len(tried)))
-                if exc.status < 500 and _is_relay_failure_body(exc.body):
+                if (exc.status < 500 and _recovery_request_allowed(body)
+                        and _is_relay_failure_body(exc.body)):
                     # 站点自己的中继坏了（它 → OpenAI 那一段），不是我们的请求
                     # 有问题，也不是这个号废了：换一个号（另一条通道）通常是纯收益。
                     logger.warning("星驰上游中继失败 status=%s account=%s，换号重试：%s",
@@ -4357,7 +4293,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                                   % (len(tried), str(detail.get("message") or "")[:120]),
                                   error=detail)
                 release()
-                if _retryable_preopen_503(exc) and attempt < attempt_cap:
+                if (attempt < attempt_cap and _recovery_request_allowed(body)
+                        and _retryable_preopen_503(exc)):
                     # A temporary 503 does not invalidate the account. Release
                     # before waiting, then recheck the same trusted candidate
                     # pool and hard caps through normal atomic selection.
@@ -4404,12 +4341,16 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                 if protected and not isinstance(exc, (OSError, http.client.HTTPException)):
                     logger.error("Xingchi gateway processing failed: %s", type(exc).__name__)
                     return failed(500, "gateway_internal_error", "星驰网关处理请求失败。")
+                if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                    return failed(504, "upstream_content_timeout", "上游连接超时，已停止重复提交。")
+                if resp is not None or not _recovery_request_allowed(body):
+                    return failed(502, "upstream_transport_error", "上游连接中断，已停止重复提交。")
                 last_error = type(exc).__name__ if protected else str(exc)[:160]
                 # 借鉴 magpie 的预头连接恢复：响应头还没到就 RST/断开时，上游通常还没
                 # 开始生成。给一次 1.2s 后的补试（不罚号 3 分钟冷却、不占换号预算）；
                 # 只补一次，避免连续坏链路把请求拖成死循环。超时错误不重放。
                 if (not transport_retried and _is_preheader_connection_error(exc)
-                        and _recovery_request_allowed(body) and path.endswith("/responses")):
+                        and path.endswith("/responses")):
                     transport_retried = True
                     tried.discard(acc.id)
                     release()
@@ -4467,6 +4408,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                     _commit_affinity(affinity_key, acc.id, response_state,
                         borrowed=info.get("affinity_borrowed", False), expected=info.get("affinity_token"),
                         observation=observation, selection_generation=info.get("affinity_selection_generation"))
+                    out.headers["Cache-Control"] = "no-store"
                     out.headers["X-Xingchi-Account"] = str(acc.id)
                     out.headers["X-Xingchi-Upstream-Model"] = upstream_model
                     out.headers["X-Xingchi-Round"] = str(xaccounts.export_record(acc).get("round_used") or 0)
@@ -4536,7 +4478,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
                        observation=observation, response_state=response_state, close_source=close_owned,
                        on_fault=_stream_fault_hook(acc),
                        chat_include_usage=mode == "chat" and (body.get("stream_options") or {}).get("include_usage") is True),
-                media_type="text/event-stream", headers={"Cache-Control": "no-store",
+                media_type="text/event-stream", headers={"Cache-Control": "no-store, no-transform",
+                    "X-Accel-Buffering": "no",
                     "X-Xingchi-Account": str(acc.id),
                     "X-Xingchi-Upstream-Model": upstream_model,
                     "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id)), **fold_headers},

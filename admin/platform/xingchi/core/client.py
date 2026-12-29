@@ -16,10 +16,14 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
 import urllib.request
+import zlib
+from datetime import timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import quote
 
 BASE = "https://api.xingchiapi.com"
@@ -98,10 +102,12 @@ def stream_idle_seconds() -> float:
 class UpstreamError(Exception):
     """上游明确返回的错误（带状态码与响应体）。"""
 
-    def __init__(self, status: int, body: str, *, url: str = "", retry_after=None):
-        super().__init__(f"upstream {status}: {body[:200]}")
+    def __init__(self, status: int, body: str, *, url: str = "", retry_after=None,
+                 body_incomplete: bool = False):
+        super().__init__(f"upstream {status}")
         self.status = status
         self.body = body
+        self.body_incomplete = body_incomplete
         self.url = url
         self.retry_after = (str(retry_after)[:128]
                             if isinstance(retry_after, (str, int, float))
@@ -143,46 +149,48 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None
     不传就用 `stream_idle_seconds()`（默认 180 秒）。传 600 那种「总时长」
     语义的旧值没有意义：一个正常吐字十分钟的回答，每次读都是毫秒级返回。
     """
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    data = _encode_json(body)
     req = urllib.request.Request(BASE + path, data=data, method="POST")
     req.add_header("Authorization", "Bearer " + key)
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "text/event-stream")
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
+    # http.client 默认发送 Accept-Encoding: identity。原始流必须可直接 read1()，
+    # 不在此层预读、解压或等待完整事件。
+    resp = _open(req, timeout=stream_idle_seconds() if timeout is None else timeout, proxy=proxy)
     try:
-        resp = _opener(proxy).open(
-            req, timeout=stream_idle_seconds() if timeout is None else timeout)
+        headers = getattr(resp, "headers", None)
+        media = _media_type(headers)
+        if (media not in ("", "text/event-stream", "application/json")
+                or _encoding(headers) != "identity"):
+            raise ValueError
+        # 只留本地流处理所需字段。HTTPResponse 已独立记录长度及分块传输状态。
+        safe = http.client.HTTPMessage()
+        if media:
+            safe["Content-Type"] = media
+        retry = _retry_after(headers)
+        if retry:
+            safe["Retry-After"] = retry
+        resp.headers = safe
         return resp
-    except urllib.error.HTTPError as exc:
-        raw = ""
-        try:
-            raw = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        raise UpstreamError(exc.code, raw, url=BASE + path,
-                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
+    except ValueError:
+        resp.close()
+        raise UpstreamError(502, "") from None
 
 
 def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0,
               proxy: str = "") -> dict:
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    data = _encode_json(body)
     req = urllib.request.Request(BASE + path, data=data, method="POST")
     req.add_header("Authorization", "Bearer " + key)
     req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    req.add_header("Accept-Encoding", "gzip")
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
-    try:
-        with _opener(proxy).open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        raw = ""
-        try:
-            raw = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        raise UpstreamError(exc.code, raw, url=BASE + path,
-                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
+    with _open(req, timeout=timeout, proxy=proxy) as resp:
+        return _read_json(resp)
 
 
 def _get_json(path: str, key: str, *, timeout: float = 30.0,
@@ -191,20 +199,102 @@ def _get_json(path: str, key: str, *, timeout: float = 30.0,
     req = urllib.request.Request(BASE + path, method="GET")
     req.add_header("Authorization", "Bearer " + key)
     req.add_header("Accept", "application/json")
+    req.add_header("Accept-Encoding", "gzip")
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
+    with _open(req, timeout=timeout, proxy=proxy) as resp:
+        payload = _read_json(resp)
+    return payload if isinstance(payload, dict) else {}
+
+
+# 网关最多解析 16,384 个字符的错误 JSON。按 UTF-8 每字符最多 4 字节留足空间。
+_MAX_ERROR_BYTES = 64 * 1024
+_MAX_JSON_BYTES = 16 * 1024 * 1024
+
+
+def _single_header(headers, name: str) -> str:
+    if not headers:
+        return ""
+    values = [v for k, v in headers.items() if k.lower() == name]
+    if len(values) > 1:
+        raise ValueError
+    return values[0].strip() if values else ""
+
+
+def _retry_after(headers) -> str | None:
+    """保留秒数或规范化后的 HTTP 日期，忽略重复、过长或畸形的值。"""
     try:
-        with _opener(proxy).open(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-        return payload if isinstance(payload, dict) else {}
+        value = _single_header(headers, "retry-after")
+        if not value or len(value) > 128 or not value.isascii() or not value.isprintable():
+            return None
+        if value.isdecimal():
+            return value
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return format_datetime(date.astimezone(timezone.utc), usegmt=True)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _media_type(headers) -> str:
+    media = _single_header(headers, "content-type").partition(";")[0].strip().lower()
+    if media.startswith("application/") and media.endswith("+json"):
+        return "application/json"
+    return media
+
+
+def _encoding(headers) -> str:
+    return _single_header(headers, "content-encoding").lower() or "identity"
+
+
+def _read_body(resp, headers, limit: int) -> bytes:
+    """分别限制线上字节与解压后字节。只接受单层、单成员且校验完整的 gzip。"""
+    encoding = _encoding(headers)
+    # HTTPResponse.read(n) 在 Content-Length 未读满时也可能只返回前缀。
+    length = getattr(resp, "length", None)
+    if encoding not in ("identity", "gzip") or (length is not None and length > limit):
+        raise ValueError
+    data = resp.read(limit + 1)
+    if len(data) > limit or (length is not None and len(data) != length):
+        raise ValueError
+    if encoding == "gzip":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = decoder.decompress(data, limit + 1)
+        if len(data) > limit or not decoder.eof or decoder.unused_data:
+            raise ValueError
+    return data
+
+
+def _read_json(resp):
+    try:
+        if _media_type(resp.headers) not in ("", "application/json"):
+            raise ValueError
+        return json.loads(_read_body(resp, resp.headers, _MAX_JSON_BYTES).decode("utf-8"))
+    except TimeoutError:
+        raise UpstreamError(504, "") from None
+    except (OSError, ValueError, RecursionError, zlib.error, http.client.HTTPException):
+        raise UpstreamError(502, "") from None
+
+
+def _open(req: urllib.request.Request, *, timeout: float, proxy: str):
+    """成功响应由调用方关闭。错误响应在此关闭，超长或不完整的正文不参与分类。"""
+    try:
+        return _opener(proxy).open(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        raw = ""
-        try:
-            raw = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        raise UpstreamError(exc.code, raw, url=BASE + path,
-                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
+        with exc:
+            body, incomplete = "", False
+            if exc.code >= 400:
+                try:
+                    body = _read_body(exc.fp, exc.headers, _MAX_ERROR_BYTES).decode("utf-8")
+                except (OSError, ValueError, zlib.error, http.client.HTTPException):
+                    incomplete = True
+            raise UpstreamError(exc.code, body, url=req.full_url, body_incomplete=incomplete,
+                                retry_after=_retry_after(exc.headers)) from None
+
+
+def _encode_json(body: dict) -> bytes:
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def catalog_models(payload: dict) -> list[dict]:

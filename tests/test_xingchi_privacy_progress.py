@@ -100,3 +100,19 @@ def test_real_denial_after_visible_content_never_publishes_or_retries(caplog):
     assert events(raw)[0] == notice
     assert events(raw)[-1]["type"] == "response.failed"
     assert b"id_rsa" not in raw and "id_rsa" not in caplog.text and b"call_fixture" not in raw
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_filtered_progress_tracks_whether_only_reasoning_was_seen(with_tool):
+    hidden = {"type": "response.reasoning_text.delta", "delta": "private-canary"}
+    progress = {"type": "response.function_call_arguments.delta", "delta": "tool-canary"}
+    item = {"type": "response.output_item.done", "output_index": 1,
+            "item": {"type": "reasoning", "id": "rs_fixture", "summary": []}}
+    source = Chunks(wire(hidden, *([progress] if with_tool else []), item))
+    wrapped = TextResponse(source, {"tools": TOOLS}, responses_stream=True)
+    raw = wrapped.read1(65536)
+    assert wrapped.reasoning_only is (not with_tool)
+    assert b"private-canary" not in raw and b"tool-canary" not in raw
+    assert events(raw) == [item]
+    wrapped.close()
+    assert source.closed

@@ -52,7 +52,7 @@ class SSEDecoder:
             return None
         try:
             event = json.loads(payload.decode("utf-8"))
-        except (ValueError, UnicodeError) as exc:
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise SSEProtocolError("upstream SSE contains invalid JSON/UTF-8") from exc
         if not isinstance(event, dict):
             raise SSEProtocolError("upstream SSE data must be an object")

@@ -207,10 +207,36 @@ def _retry_after_from(body: str, header=None) -> int | None:
     return None
 
 
+def _exceeds_json_depth(body: str, max_depth: int = 500) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+    return False
+
+
 def _retryable_preopen_503(exc: client.UpstreamError) -> bool:
     """Only an explicit pre-response 503 without a known balance failure."""
     # Oversized/deep error bodies stay outside the automatic replay boundary.
-    if exc.status != 503 or len(exc.body) > _MAX_ERROR_CODE_CHARS:
+    if (exc.status != 503 or getattr(exc, "body_incomplete", False)
+            or not isinstance(exc.body, str) or len(exc.body) > _MAX_ERROR_CODE_CHARS
+            or _exceeds_json_depth(exc.body)):
         return False
     try:
         payload = json.loads(exc.body)
@@ -4331,6 +4357,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     _commit_affinity(affinity_key, acc.id, response_state,
                         borrowed=info.get("affinity_borrowed", False), expected=info.get("affinity_token"),
                         observation=observation, selection_generation=info.get("affinity_selection_generation"))
+                    out.headers["Cache-Control"] = "no-store"
                     out.headers["X-Xingchi-Account"] = str(acc.id)
                     out.headers["X-Xingchi-Upstream-Model"] = upstream_model
                     out.headers["X-Xingchi-Round"] = str(xaccounts.export_record(acc).get("round_used") or 0)
@@ -4400,7 +4427,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                        observation=observation, response_state=response_state, close_source=close_owned,
                        on_fault=_stream_fault_hook(acc),
                        chat_include_usage=mode == "chat" and (body.get("stream_options") or {}).get("include_usage") is True),
-                media_type="text/event-stream", headers={"Cache-Control": "no-store",
+                media_type="text/event-stream", headers={"Cache-Control": "no-store, no-transform",
+                    "X-Accel-Buffering": "no",
                     "X-Xingchi-Account": str(acc.id),
                     "X-Xingchi-Upstream-Model": upstream_model,
                     "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id)), **fold_headers},

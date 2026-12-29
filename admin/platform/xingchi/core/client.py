@@ -114,19 +114,25 @@ class UpstreamError(Exception):
             return {}
 
 
-def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
-    """构造 opener。`proxy` 为空时**显式禁用**系统代理（保持旧行为）。
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """请求只发往指定端点。不要解析 Location、重发请求或转发请求头。"""
 
-    为什么要能传：站点按**出口 IP** 限流，48 个号共用一个本机出口时，
-    轮号轮得再勤也绕不过那一层（2026-12-09 归因）。代理由
-    `admin.proxy_egress.resolve()` 按账号挑，调用方传进来即可。
-    传空仍走 `ProxyHandler({})`：容器里的 `http_proxy` 不能被顺手用上。
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
+    """只使用调用方显式指定的代理，保留证书链和主机名校验，不跟随重定向。
+
+    HTTPS 建连时间受 `ADMIN_UPSTREAM_CONNECT_TIMEOUT` 限制（默认 10 秒，
+    设为 0 则沿用调用方超时）。建连后恢复调用方指定的读写超时。
     """
-    text = (proxy or "").strip()
-    if not text:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    handlers = urllib.request.ProxyHandler({"http": text, "https": text})
-    return urllib.request.build_opener(handlers)
+    from admin.networking import upstream_http
+
+    # 复用证书信任库和建连超时。每个响应仍独占 socket，网关取消时可单独中断。
+    return upstream_http.build_opener(False, _NoRedirect(), proxy=proxy)
 
 
 def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None,
@@ -293,3 +299,83 @@ def list_models(key: str, *, timeout: float = 30.0, proxy: str = "") -> list[dic
     plain = payload if isinstance(payload.get("data"), list) else _get_json(
         "/v1/models", key, **request_options)
     return plain.get("data") or []
+
+
+def _header_value(headers, name: str) -> str:
+    """Read one header from Starlette Headers or a plain case-sensitive dict."""
+    if headers is None:
+        return ""
+    value = None
+    try:
+        value = headers.get(name)
+    except Exception:  # noqa: BLE001
+        value = None
+    if value is None:
+        try:
+            wanted = name.lower()
+            for key, item in headers.items():
+                if str(key).lower() == wanted:
+                    value = item
+                    break
+        except Exception:  # noqa: BLE001
+            value = None
+    if value is None:
+        return ""
+    try:
+        return str(value).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _turn_metadata_object(headers, body: dict) -> dict:
+    """Prefer the real inbound Desktop metadata; fall back to client_metadata."""
+    client_meta = body.get("client_metadata") if isinstance(body.get("client_metadata"), dict) else {}
+    raw = _header_value(headers, "x-codex-turn-metadata")
+    if not raw:
+        raw = str(client_meta.get("x-codex-turn-metadata") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def child_scope(headers, body: dict) -> str:
+    """Partition a parent's local state by a bounded, explicit child identity.
+
+    Only a digest is retained. Never derive the child from message text,
+    a turn id, or a role shared by all children.
+    """
+    import hashlib
+    body = body if isinstance(body, dict) else {}
+    meta = _turn_metadata_object(headers, body)
+    cm = body.get("client_metadata")
+    cm = cm if isinstance(cm, dict) else {}
+
+    def value(raw):
+        if isinstance(raw, str) and 0 < len(raw) <= 4096 and raw.isprintable():
+            return raw.strip()
+        return ""
+
+    def fields(name, aliases=()):
+        values = [_header_value(headers, h) for h in aliases]
+        values.extend(obj.get(name) for obj in (meta, cm, body))
+        return list(dict.fromkeys(v for raw in values if (v := value(raw))))
+
+    agent = fields("agent_id", ("x-codex-agent-id", "x-agent-id"))
+    child = fields("subagent_id", ("x-codex-subagent-id", "x-subagent-id"))
+    child += fields("child_session_id", ("x-child-session-id",))
+    path = [v for v in fields("agent_name") if v.startswith("/root/") and len(v) > 6]
+    parent = fields("parent_thread_id", ("x-codex-parent-thread-id", "x-parent-thread-id"))
+    parent += fields("parent_session_id", ("x-parent-session-id",))
+    thread = fields("thread_id", ("thread-id", "thread_id", "x-thread-id"))
+    session = fields("session_id", ("session-id", "x-session-id", "x-conversation-id", "session_id"))
+    if not (child or path or parent or agent):
+        return ""
+    if not (session or thread or parent or child or agent):
+        return ""
+    raw = json.dumps([session, thread, parent, child, agent, path],
+                     ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()

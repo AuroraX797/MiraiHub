@@ -1,22 +1,27 @@
 """插件管理接口：列表 / 安装（zip）/ 卸载 / 启停 / 打包。
 
-**装卸启停都要重启才生效**（平台包是进程级模块）。接口一律回
-`restart_required: true`，由调用方决定何时 `python main.py --restart`。
+安装或启停平台包通常需要重启，实际以返回的 restart_required 为准。
+出站隐私模块的开关在下一次请求时生效。
 """
 from __future__ import annotations
 
 import logging
 import pathlib
 import tempfile
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy.exc import SQLAlchemyError
 
 from admin.security import require_admin
+from .magpie_panel import router as magpie_router
 
 logger = logging.getLogger("admin.plugins")
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
+router.include_router(magpie_router)
 
 #: 上传体积上限（MB）。解压后还有 `plugin.MAX_TOTAL_BYTES` 兜底。
 _MAX_UPLOAD_MB = 32
@@ -27,6 +32,50 @@ def list_plugins(_: bool = Depends(require_admin)):
     from admin.platform import plugin
 
     return {"items": plugin.list_plugins()}
+
+
+class PrivacyTarget(BaseModel):
+    enabled: StrictBool
+    mode: Literal["off", "normal", "strict"]
+    actions: dict[str, Literal["warn", "block"]] = Field(default_factory=dict)
+
+    model_config = {"extra": "forbid"}
+
+
+@router.get("/xingchi_privacy/settings")
+def get_privacy(response: Response, _: bool = Depends(require_admin)):
+    from admin.platform import outbound_privacy
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return outbound_privacy.settings()
+    except (SQLAlchemyError, outbound_privacy.PrivacyModuleUnavailable):
+        raise HTTPException(503, "暂时无法读取出站隐私设置。") from None
+
+
+@router.get("/xingchi_privacy/preview/{platform}")
+def preview_privacy(platform: str, response: Response, _: bool = Depends(require_admin)):
+    from admin.platform import outbound_privacy
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return outbound_privacy.preview(platform)
+    except KeyError:
+        raise HTTPException(404, "未找到该推理平台。") from None
+    except (SQLAlchemyError, outbound_privacy.PrivacyModuleUnavailable):
+        raise HTTPException(503, "暂时无法验证出站隐私设置。") from None
+
+
+@router.put("/xingchi_privacy/settings/{platform}")
+def set_privacy(platform: str, body: PrivacyTarget, response: Response, _: bool = Depends(require_admin)):
+    from admin.platform import outbound_privacy
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return outbound_privacy.set_platform(platform, **body.model_dump(exclude_unset=True))
+    except KeyError:
+        raise HTTPException(404, "未找到该推理平台。") from None
+    except ValueError:
+        raise HTTPException(422, "该平台或类别不支持指定的隐私处理方式。") from None
+    except (SQLAlchemyError, outbound_privacy.PrivacyModuleUnavailable):
+        raise HTTPException(503, "暂时无法保存出站隐私设置。") from None
 
 
 @router.post("/install")

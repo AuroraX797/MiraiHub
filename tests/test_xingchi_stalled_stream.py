@@ -384,9 +384,9 @@ def test_prefetch_failure_never_restarts_a_recovery(site, monkeypatch, failure):
 
     async def peek(resp, **kwargs):
         if failure == "timeout":
-            return None
+            return None, None
         return wire([{"type": "response.failed", "response": {
-            "status": "failed", "error": {"code": failure, "message": failure}}}])
+            "status": "failed", "error": {"code": failure, "message": failure}}}]), None
 
     monkeypatch.setattr(gateway, "_peek_first_content", peek)
     result = site.post()
@@ -424,3 +424,55 @@ def test_reduced_but_missing_original_task_is_not_a_safe_recovery(site, monkeypa
 
     monkeypatch.setattr(gateway, "_with_tool_headroom", lossy)
     assert site.post().status_code == 409 and len(site.attempts) == 1
+
+
+@pytest.mark.parametrize("prefix", [b"", wire([{"type": "response.created", "response": {"output": []}}])])
+def test_prefetch_eof_is_consumed_once_without_replaying_recovery(site, monkeypatch, prefix):
+    assert b"upstream_reasoning_stalled" in site.post().content
+    monkeypatch.setattr(gateway, "first_byte_seconds", lambda: 5)
+    monkeypatch.setattr(gateway, "content_gate_seconds", lambda: 5)
+    monkeypatch.setattr(gateway, "first_event_guard_seconds", lambda: 2)
+
+    class Ended:
+        reads = closes = 0
+
+        def read1(self, _size):
+            self.reads += 1
+            if prefix and self.reads == 1:
+                return prefix
+            if self.reads == 1 + bool(prefix):
+                return b""
+            raise AssertionError("read after EOF")
+
+        def close(self):
+            self.closes += 1
+
+    source = Ended()
+
+    def open_stream(path, body, key, **kwargs):
+        site.attempts.append(body)
+        return source
+
+    monkeypatch.setattr(gateway.client, "open_stream", open_stream)
+    result = site.post()
+    assert result.status_code == 200
+    assert result.content.startswith(prefix)
+    assert result.content.count(b"response.failed") == 1
+    assert b"upstream_incomplete_stream" in result.content and b"response.completed" not in result.content
+    assert source.reads == 1 + bool(prefix) and source.closes == 1
+    assert site.post().status_code == 409 and len(site.attempts) == 2
+
+
+def test_withheld_tool_progress_cannot_mark_a_stall_recoverable():
+    source = io.BytesIO(wire([reason(i) for i in range(257)]))
+    source.reasoning_only = False
+    state = {}
+
+    async def check():
+        return b"".join([part async for part in gateway._relay(
+            source, mode="responses", model="test", response_state=state)])
+
+    raw = asyncio.run(check())
+    assert source.closed and raw.count(b"response.failed") == 1
+    assert state["error_kind"] == stall_recovery.STALLED
+    assert state["reasoning_only_stall"] is False

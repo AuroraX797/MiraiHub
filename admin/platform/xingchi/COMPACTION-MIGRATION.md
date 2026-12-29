@@ -38,6 +38,8 @@ XINGCHI_FIT_CONTEXT=trim
 
 ## 摘要和体积策略
 
+按轮阈值与步长参考 [xingchi-turn-guard 1.3.10](https://github.com/q80480305/xingchi-turn-guard/blob/3e0ef06b1a0fd37e2d9aed12f34b6f6343fac80f/turn-guard.middleware.js#L1109-L1144)（MIT 许可证）。[turn_guard.py](turn_guard.py) 保留了许可声明。
+
 按轮摘要先从全量历史重算模型连续回复段。相邻的助手消息、推理和并行调用属于同一段，用户消息、工具回执和控制项会分段。超过 85 段时按 55 段为步长生成摘要，通常保留最近 30 段。工具数或体积触限可以提前触发。停滞恢复时通常保留最近 12 段。显式设置的工具保留数单独检查。摘要最多 18,000 字符，保留用户原话、控制项和近期工具结果。摘要中的文字、命令和链接只作为历史数据。没有额外模型调用。
 
 `XINGCHI_FIT_CONTEXT` 独立控制请求体积。

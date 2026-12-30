@@ -18,7 +18,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from admin import db as database
 from admin.models import PlatformPlugin, SystemSetting
 from admin.platform import privacy_module, registry
-from admin.platform.privacy_contract import PrivacyBlocked, PrivacyModuleUnavailable
+from admin.platform.privacy_contract import PrivacyBlocked, PrivacyConflict, PrivacyModuleUnavailable
 
 PLUGIN_ID = privacy_module.PLUGIN_ID
 MASTER = "@enabled"
@@ -178,6 +178,37 @@ def settings() -> dict:
             "platforms": [state.item(pid, label) for pid, label in targets.items()]}
 
 
+def check_workbuddy_masks(db, *, mode: str | None = None, reversible: bool | None = None) -> None:
+    """Validate both settings together before activating either WorkBuddy mask."""
+    from admin.runtime import runtime_settings as runtime
+
+    # SQLite ignores FOR UPDATE. Reserve its writer before reading either key.
+    if db.get_bind().dialect.name == "sqlite":
+        conn = db.connection()
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+    mask_key = runtime.PREFIX + "MASK_ENABLED"
+    keys = (_key("workbuddy"), _last_key("workbuddy"), mask_key)
+    values = dict(db.execute(select(SystemSetting.key, SystemSetting.value)
+                             .where(SystemSetting.key.in_(keys)).with_for_update()).all())
+    if mode is None:
+        # Check saved choices even while paused so resuming the plugin remains safe.
+        mode = Snapshot(True, values).configured("workbuddy")
+    if mode not in ("normal", "strict"):
+        return
+    if reversible is None:
+        reversible = runtime.settings.MASK_ENABLED
+        if not reversible and mask_key in values:
+            # Another worker may already have saved its override.
+            try:
+                reversible = runtime._coerce(runtime.BY_ATTR["MASK_ENABLED"], values[mask_key])
+            except (TypeError, ValueError):
+                raise PrivacyModuleUnavailable() from None
+    if reversible:
+        raise PrivacyConflict("WorkBuddy 的普通或严格保护与可逆遮罩（MASK_ENABLED）冲突。"
+                              "未保存该设置，请选基础保护或关闭可逆遮罩。")
+
+
 def set_platform(platform: str, *, enabled: bool, mode: str, actions: dict[str, str] | None = None) -> dict:
     targets = _targets()
     if platform not in targets:
@@ -198,6 +229,8 @@ def set_platform(platform: str, *, enabled: bool, mode: str, actions: dict[str, 
 
     def save():
         with database.SessionLocal() as db:
+            if platform == "workbuddy" and enabled and mode in ("normal", "strict"):
+                check_workbuddy_masks(db, mode=mode)
             for key, value in values.items():
                 row = db.merge(SystemSetting(key=key, value=value))
                 # A concurrent save may have changed a value since merge read it.

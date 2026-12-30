@@ -132,7 +132,8 @@ python admin/platform/skill/scripts/verify_platform.py  # 接入后验收
 | 普通 | `normal` | 增加常见联系方式等个人信息规则 |
 | 严格 | `strict` | 扩大识别范围，更容易误判代码、路径和业务编号 |
 
-- 保护按实际路由生效。星驰先在本地恢复可用的会话历史，再检查消息和工具结果。其他平台检查出站前的协议请求体，不提供星驰专用的多轮映射。若 WorkBuddy 已开启原有 `MASK_ENABLED` 可逆遮罩，可与基础保护配合。普通或严格档的设置可以保存。两种保护同时启用时，推理请求会返回 HTTP 409（`outbound_privacy_conflict`）并停止转发，系统不会自动降低档位。请改为基础保护或关闭可逆遮罩。
+- 保护按实际路由生效。星驰先在本地恢复可用的会话历史，再检查消息和工具结果。其他平台检查出站前的协议请求体，不提供星驰专用的多轮映射。
+- WorkBuddy 原有可逆遮罩（`MASK_ENABLED`）可与基础保护配合。普通或严格档与可逆遮罩互斥，暂停模块时也检查已选的档位。平台设置和重新启用模块遇到冲突会返回 HTTP 409，运行配置批量保存会在 `errors.MASK_ENABLED` 报错。冲突项保持原值。请选择基础保护或关闭可逆遮罩。若升级或更改环境变量后出现旧配置冲突，推理请求仍返回 HTTP 409（`outbound_privacy_conflict`）并停止转发，不会自动降级。
 - 星驰可选用[本地 Magpie 程序](tools/magpie-redact/README.md)。把 `XINGCHI_MAGPIE_BIN` 设为已编译程序的绝对路径后重启，在平台面板里配置分类动作、词表和规则。**警告会原样发送匹配文本**，需要保密时应选遮盖或拦截。规则导出文件含明文，需妥善保存。
 - 映射按调用方和会话隔离。多个子会话共用父会话时，请为它们提供各自稳定的线程或子会话标识。映射只留在网关进程内，重启、超时回收或切换策略后，部分续写需要重新提供上下文。工具参数只有在通过结构校验和相应还原检查后才会交付。转发前若必需的引擎或规则不可用，网关会停止转发，返回 HTTP 503 和可读的错误信息。错误码为 `xingchi_privacy_unavailable` 或 `outbound_privacy_unavailable`。
 - 本模块检查文本，不会对图片做 OCR、遮挡像素或识别所有附件内容。脱敏后的上下文仍可能包含可识别信息。开启保护时，网关请求诊断缓存只保留元数据。反向代理、调试工具及第三方平台日志需分别配置。
@@ -140,7 +141,13 @@ python admin/platform/skill/scripts/verify_platform.py  # 接入后验收
 
 #### 从源码构建可选的星驰脱敏程序
 
-仓库已包含固定版本的 Magpie 源码。构建前可用 [upstream.json](tools/magpie-redact/upstream.json) 核对上游提交和 53 个文件的 Git 对象编号。使用 Go 1.26 或更高版本，在仓库根目录执行以下命令。
+仓库已收录 [Magpie 固定提交](https://github.com/yetone/magpie/tree/e004e9cb47af3602f4cc5a61962a393b86552b27) 的 53 个文件。可在装有项目测试依赖的环境中，从仓库根目录运行以下命令，逐个对照 [upstream.json](tools/magpie-redact/upstream.json) 中的 Git 对象编号。校验无需 Go 或联网。
+
+```sh
+python -m pytest -q tests/test_xingchi_magpie_worker.py::test_vendored_sources_match_the_pinned_git_blobs
+```
+
+使用 Go 1.26 或更高版本，从仓库根目录构建本地程序。
 
 ```sh
 cd tools/magpie-redact

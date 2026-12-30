@@ -991,6 +991,31 @@ describe('出站隐私', () => {
     expect(saved.platforms[1]).toMatchObject({ enabled: true, mode: 'strict' })
   })
 
+  it('WorkBuddy 关闭时允许显式选择基础档再开启，发生冲突不会自动降级', async () => {
+    const saved = initial()
+    mocks.privacy.mockResolvedValueOnce(saved)
+      .mockRejectedValueOnce(new ApiError(409, 'untrusted note'))
+      .mockResolvedValueOnce({ ...saved.platforms[1]!, mode: 'off', enabled: true })
+    await mountPage()
+    await clickButton('出站隐私')
+    await waitFor(() => !!selector('WorkBuddy'), 'workbuddy privacy')
+    const toggle = selector('WorkBuddy')!
+    toggle.click()
+    await settle()
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(bodyText()).toContain('未保存')
+    expect(bodyText()).not.toContain('untrusted note')
+    expect(mocks.privacy).toHaveBeenCalledTimes(2)
+    const choose = toggle.closest('li')!.querySelector<HTMLButtonElement>('.op-basic')!
+    expect(choose.textContent).toContain('基础')
+    choose.click()
+    await settle()
+    expect(mocks.privacy.mock.calls[2]?.[2].body).toEqual({ enabled: true, mode: 'off' })
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect(toggle.closest('li')!.querySelector('select')!.value).toBe('off')
+    expect(bodyText()).not.toContain('未保存')
+  })
+
   it('写入失败时不显示已保存，允许重新加载服务器设置', async () => {
     mocks.privacy.mockResolvedValueOnce(initial()).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(initial())
     await mountPage()

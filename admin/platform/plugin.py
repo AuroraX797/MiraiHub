@@ -375,6 +375,9 @@ def _upsert(plugin_id: str, **fields) -> dict:
     from admin.models import PlatformPlugin
 
     with _db() as db:
+        if plugin_id == "xingchi_privacy" and fields.get("enabled"):
+            from admin.platform.outbound_privacy import check_workbuddy_masks
+            check_workbuddy_masks(db)
         row = db.query(PlatformPlugin).filter(PlatformPlugin.id == plugin_id).first()
         if row is None:
             row = PlatformPlugin(id=plugin_id)

@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight, ShieldCheck, ShieldOff, SlidersHorizontal } 
 import { useMediaQuery } from '@/components/_internal/media'
 import { Btn, DetailDrawer } from '@/components'
 import { useConfirm } from '@/composables'
+import { ApiError } from '@/api/http'
 import { useI18n, type MessageKey } from '@/i18n'
 import {
   disablePlugin, enablePlugin, getPrivacy, previewPrivacy, savePrivacy,
@@ -39,6 +40,7 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref<'loadFailed' | 'saveFailed' | null>(null)
 const saved = ref(false)
+const maskConflict = ref(false)
 const search = ref('')
 const active = computed(() => state.value?.platforms.filter(p => p.enabled).length ?? 0)
 const visible = computed(() => {
@@ -149,6 +151,7 @@ async function read() {
   const request = new AbortController()
   reading = request
   loading.value = true
+  maskConflict.value = false
   saved.value = false
   error.value = null
   try {
@@ -231,9 +234,15 @@ async function update(enabled: boolean, item?: PrivacyTarget, mode: PrivacyMode 
       }
       config.enabled = enabled
     }
+    if (!item || item.platform === 'workbuddy') maskConflict.value = false
     saved.value = true
-  } catch {
-    error.value = 'saveFailed'
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 409 && enabled && (!item || item.platform === 'workbuddy')) {
+      maskConflict.value = true
+      if (!item) search.value = ''
+    } else {
+      error.value = 'saveFailed'
+    }
   } finally {
     saving.value = false
   }
@@ -316,9 +325,14 @@ function setAction(item: PrivacyTarget, kind: string, event: Event) {
           <p v-if="item.platform === 'xingchi' && (!item.enabled || !state.enabled)" class="op-note op-warning">
             {{ t(isMagpie(item) ? 'privacy.magpieDisabled' : 'privacy.xingchiDisabled') }}
           </p>
-          <p v-if="item.platform === 'workbuddy'" class="op-note op-warning">
-            {{ t('privacy.workbuddyMasking') }}
-          </p>
+          <div v-if="item.platform === 'workbuddy'" class="op-note op-warning">
+            <p v-if="maskConflict" role="alert">{{ t('privacy.maskConflict') }}</p>
+            <span v-else>{{ t('privacy.workbuddyMasking') }}</span>
+            <button
+              v-if="maskConflict && !item.enabled" type="button" class="op-example op-basic"
+              :disabled="saving" @click="update(true, item, 'off')"
+            >{{ t('privacy.enableBasic') }}</button>
+          </div>
           <div v-if="sampleId === item.platform" class="op-sample" role="status">
             <template v-if="sampleError">
               {{ t('privacy.exampleFailed') }}

@@ -189,6 +189,9 @@ def test_missing_executable_never_opens(site, monkeypatch, tmp_path):
     monkeypatch.setenv("XINGCHI_MAGPIE_BIN", str(tmp_path / "absent"))
     response = site.post({"input": "password=" + SYNTHETIC})
     assert response.status_code == 503 and not site.sent and SYNTHETIC not in response.text
+    assert response.json()["error"]["code"] == "xingchi_privacy_unavailable"
+    assert "停止转发" in response.json()["error"]["message"]
+    assert response.headers["x-should-retry"] == "false"
 
 
 @pytest.mark.parametrize("first,second,same", [

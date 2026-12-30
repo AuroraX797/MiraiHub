@@ -241,6 +241,8 @@ def test_provider_failure_and_unsupported_requests_cannot_fall_through(routes, m
     assert result.status_code == 503 and not seen
     assert "fixture failure" not in result.text and EMAIL not in result.text
     assert result.json()["error"]["code"] == "outbound_privacy_unavailable"
+    assert "未转发" in result.json()["error"]["message"]
+    assert result.headers["x-should-retry"] == "false"
 
 
 def test_rewrite_cache_is_erased_on_exit_and_isolated_from_other_requests(monkeypatch):
@@ -481,6 +483,157 @@ def test_nested_model_in_tool_history_does_not_select_the_route():
     result = json.loads(dispatch._replace_model(raw, "mapped-route"))
     assert result["input"][0]["model"] == "nested-and-wrong"
     assert result["model"] == "mapped-route"
+
+
+@pytest.mark.parametrize("mode", ["normal", "strict"])
+@pytest.mark.parametrize("paused", [False, True])
+def test_refuse_conflicting_workbuddy_level_without_changing_saved_choice(control, monkeypatch, mode, paused):
+    from admin.config import settings as config
+
+    api, sessions = control
+    monkeypatch.setattr(config, "MASK_ENABLED", True)
+    if paused:
+        assert api.post(PLUGIN + "/disable").status_code == 200
+    change(api, "xingchi", mode=mode)
+    change(api, "workbuddy", False, "strict")
+    before = settings(api)
+    rejected = api.put(SETTINGS + "/workbuddy", json={"enabled": True, "mode": mode})
+    assert rejected.status_code == 409
+    assert "MASK_ENABLED" in rejected.json()["detail"]
+    assert rejected.headers["cache-control"] == "no-store"
+    assert settings(api) == before
+    with sessions() as db:
+        assert db.get(SystemSetting, "outbound_privacy.workbuddy").value == "debug"
+        assert db.get(SystemSetting, "outbound_privacy_last.workbuddy").value == "strict"
+    change(api, "workbuddy", mode="off")
+    assert api.put(SETTINGS + "/workbuddy", json={"enabled": True, "mode": mode}).status_code == 409
+    assert settings(api)[1]["workbuddy"] == (True, "off")
+    change(api, "workbuddy", False, mode)
+    monkeypatch.setattr(config, "MASK_ENABLED", False)
+    change(api, "workbuddy", mode=mode)
+
+
+@pytest.mark.parametrize("enable", [True, "1", "on", None, ""])
+def test_reversible_mask_cannot_override_workbuddy_through_runtime_config(control, monkeypatch, enable):
+    from admin import runtime_settings as runtime
+    from admin.routers import runtime_config
+
+    api, sessions = control
+    api.app.include_router(runtime_config.router)
+    monkeypatch.setattr(runtime.settings, "MASK_ENABLED", False)
+    monkeypatch.setattr(runtime.settings, "MASK_KINDS", "")
+    monkeypatch.setitem(runtime._ENV_DEFAULTS, "MASK_ENABLED", True)
+    key = runtime.PREFIX + "MASK_ENABLED"
+    with sessions() as db:
+        db.add(SystemSetting(key=key, value="False"))
+        db.commit()
+    change(api, "workbuddy", mode="strict")
+    result = api.put("/api/runtime-config", json={"updates": {"MASK_KINDS": "EMAIL", "MASK_ENABLED": enable}})
+    assert result.status_code == 200
+    receipt = result.json()
+    assert "WorkBuddy" in receipt["errors"]["MASK_ENABLED"]
+    assert receipt["changed"] == ["MASK_KINDS"] and not receipt["reverted"]
+    assert runtime.settings.MASK_ENABLED is False
+    with sessions() as db:
+        assert db.get(SystemSetting, key).value == "False"
+    change(api, "workbuddy", mode="off")
+    ok = api.put("/api/runtime-config", json={"updates": {"MASK_ENABLED": enable}})
+    assert ok.status_code == 200 and not ok.json()["errors"]
+    assert runtime.settings.MASK_ENABLED is True
+
+
+def test_concurrent_workbuddy_and_reversible_saves_only_allow_one(control, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from admin import runtime_settings as runtime
+    from admin.platform import outbound_privacy
+
+    _, sessions = control
+    monkeypatch.setattr(runtime.settings, "MASK_ENABLED", False)
+    barrier = Barrier(2, timeout=10)
+
+    def platform():
+        barrier.wait()
+        try:
+            outbound_privacy.set_platform("workbuddy", mode="strict", enabled=True)
+        except outbound_privacy.PrivacyConflict:
+            return False
+        return True
+
+    def reversible():
+        with sessions() as db:
+            barrier.wait()
+            result = runtime.save(db, {"MASK_ENABLED": True})
+            return "MASK_ENABLED" in result["changed"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(platform)
+        second = pool.submit(reversible)
+        choices = first.result(), second.result()
+    assert sum(choices) == 1
+    with sessions() as db:
+        level = db.get(SystemSetting, "outbound_privacy.workbuddy")
+        override = db.get(SystemSetting, runtime.PREFIX + "MASK_ENABLED")
+        assert (level is not None and level.value == "strict",
+                override is not None and override.value == "True") == choices
+    assert runtime.settings.MASK_ENABLED == choices[1]
+
+
+def test_persisted_reversible_mask_on_another_worker_still_blocks_save(control, monkeypatch):
+    from admin import runtime_settings as runtime
+
+    api, sessions = control
+    monkeypatch.setattr(runtime.settings, "MASK_ENABLED", False)
+    with sessions() as db:
+        db.add(SystemSetting(key=runtime.PREFIX + "MASK_ENABLED", value="True"))
+        db.commit()
+    result = api.put(SETTINGS + "/workbuddy", json={"enabled": True, "mode": "strict"})
+    assert result.status_code == 409 and settings(api)[1]["workbuddy"] == (False, "normal")
+
+
+def test_plugin_install_conflict_keeps_disabled_module_and_previous_files(control, monkeypatch, tmp_path):
+    from io import BytesIO
+    from zipfile import ZipFile
+    import admin.platform
+    from admin.config import settings as config
+
+    api, _ = control
+    root = tmp_path / "plugins"
+    previous = root / "xingchi_privacy"
+    previous.mkdir(parents=True)
+    (previous / "README.md").write_text("previous", encoding="utf-8")
+    monkeypatch.setenv("MIRAIHUB_PLUGIN_DIR", str(root))
+    monkeypatch.setattr(admin.platform, "__path__", list(admin.platform.__path__))
+    monkeypatch.setattr(config, "MASK_ENABLED", False)
+    change(api, "workbuddy", mode="strict")
+    assert api.post(PLUGIN + "/disable").status_code == 200
+    monkeypatch.setattr(config, "MASK_ENABLED", True)
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("plugin.json", json.dumps({"id": "xingchi_privacy", "version": "1.0.0"}))
+        archive.writestr("__init__.py", "def install(): pass\n")
+    result = api.post("/api/plugins/install?replace=true&override=true",
+                      files={"file": ("plugin.zip", data.getvalue(), "application/zip")})
+    assert result.status_code == 409 and "WorkBuddy" in result.json()["detail"]
+    assert not settings(api)[0]
+    assert (previous / "README.md").read_text(encoding="utf-8") == "previous"
+    assert not (previous / "__init__.py").exists()
+
+
+def test_master_reenable_checks_conflict_after_environment_change(control, monkeypatch):
+    from admin.config import settings as config
+
+    api, _ = control
+    monkeypatch.setattr(config, "MASK_ENABLED", False)
+    change(api, "workbuddy", mode="normal")
+    assert api.post(PLUGIN + "/disable").status_code == 200
+    monkeypatch.setattr(config, "MASK_ENABLED", True)
+    blocked = api.post(PLUGIN + "/enable")
+    assert blocked.status_code == 409 and "WorkBuddy" in blocked.json()["detail"]
+    assert not settings(api)[0]
+    change(api, "workbuddy", mode="off")
+    assert api.post(PLUGIN + "/enable").status_code == 200
+    assert settings(api)[0]
 
 
 @pytest.mark.parametrize("mode", ["normal", "strict"])

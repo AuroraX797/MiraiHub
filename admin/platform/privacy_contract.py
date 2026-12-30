@@ -15,6 +15,10 @@ class PrivacyBlocked(ValueError):
         self.rule = rule
 
 
+class PrivacyConflict(ValueError):
+    """Two incompatible masking policies would take effect on the same route."""
+
+
 class PrivacyModuleUnavailable(RuntimeError):
     """The required privacy module is disabled or failed to load."""
 

@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.exc import SQLAlchemyError
 
+from admin.platform.privacy_contract import PrivacyConflict, PrivacyModuleUnavailable
 from admin.security import require_admin
 from .magpie_panel import router as magpie_router
 
@@ -72,6 +73,8 @@ def set_privacy(platform: str, body: PrivacyTarget, response: Response, _: bool 
         return outbound_privacy.set_platform(platform, **body.model_dump(exclude_unset=True))
     except KeyError:
         raise HTTPException(404, "未找到该推理平台。") from None
+    except PrivacyConflict as exc:
+        raise HTTPException(409, str(exc), headers={"Cache-Control": "no-store"}) from None
     except ValueError:
         raise HTTPException(422, "该平台或类别不支持指定的隐私处理方式。") from None
     except (SQLAlchemyError, outbound_privacy.PrivacyModuleUnavailable):
@@ -83,7 +86,7 @@ async def install_plugin(file: UploadFile = File(...),
                          replace: bool = False,
                          override: bool = False,
                          _: bool = Depends(require_admin)):
-    """上传 zip 安装插件。校验失败一律 400 并给出可读原因。
+    """上传 zip 安装插件。安装包校验失败返回 400，隐私配置冲突返回 409。
 
     `override=true` 允许**覆盖内建平台**（改了内建源码 → 打包 → 导入即更新）。
     """
@@ -106,6 +109,10 @@ async def install_plugin(file: UploadFile = File(...),
                 out.write(chunk)
         try:
             result = plugin.install_from_zip(tmp, replace=replace, override=override)
+        except PrivacyConflict as exc:
+            raise HTTPException(409, str(exc), headers={"Cache-Control": "no-store"}) from None
+        except (SQLAlchemyError, PrivacyModuleUnavailable):
+            raise HTTPException(503, "暂时无法安装插件，请检查当前设置。") from None
         except plugin.PluginError as exc:
             raise HTTPException(400, str(exc)) from exc
     finally:
@@ -122,6 +129,10 @@ def enable_plugin(plugin_id: str, _: bool = Depends(require_admin)):
 
     try:
         return plugin.set_enabled(plugin_id, True)
+    except PrivacyConflict as exc:
+        raise HTTPException(409, str(exc), headers={"Cache-Control": "no-store"}) from None
+    except (SQLAlchemyError, PrivacyModuleUnavailable):
+        raise HTTPException(503, "暂时无法启用插件，请检查当前设置。") from None
     except plugin.PluginError as exc:
         raise HTTPException(400, str(exc)) from exc
 
